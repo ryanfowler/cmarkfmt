@@ -29,7 +29,7 @@ use std::sync::Arc;
 use document::Document;
 use render::{DocumentWriter, Renderer};
 use semantics::Token;
-use tree::Block;
+use tree::Tree;
 
 /// The maximum number of times that verification renders one document.
 const MAX_PASSES: usize = 5;
@@ -250,19 +250,19 @@ impl Formatter {
     pub fn format(&self, input: &str) -> Result<String, Error> {
         let document = Document::new(input, self.syntax);
         let output = if self.verify {
-            let mut blocks = parse::parse(&document.body, self.syntax, true)?;
-            self.format_code(&mut blocks);
-            self.render_verified(&document, &blocks)?
+            let mut tree = parse::parse(&document.body, self.syntax, true)?;
+            self.format_code(&mut tree);
+            self.render_verified(&document, &tree)?
         } else {
             self.render_input(&document)?
         };
         Ok(document.finish(output, self.line_ending))
     }
 
-    /// Applies the code formatter to `blocks`.
-    fn format_code(&self, blocks: &mut [Block<'_>]) {
+    /// Applies the code formatter to `tree`.
+    fn format_code(&self, tree: &mut Tree<'_>) {
         if let Some(format) = &self.code_formatter {
-            tree::format_code(blocks, &**format);
+            tree.format_code(&**format);
         }
     }
 
@@ -276,43 +276,39 @@ impl Formatter {
         }
     }
 
-    /// Parses and renders one block of `document` at a time.
+    /// Parses and renders one part of `document` at a time.
     fn render_input(&self, document: &Document<'_>) -> Result<String, Error> {
         let renderer = self.renderer(false);
         let mut writer =
             DocumentWriter::new(&renderer, document.has_front_matter(), document.body.len());
-        parse::for_each_block(&document.body, self.syntax, false, |mut block| {
-            self.format_code(std::slice::from_mut(&mut block));
-            writer.push(block);
+        parse::parse_in_parts(&document.body, self.syntax, |tree| {
+            self.format_code(tree);
+            writer.push(tree);
         })?;
         Ok(document.with_body(writer.finish()))
     }
 
-    fn render(&self, document: &Document<'_>, blocks: &[Block<'_>], keep_markers: bool) -> String {
-        document.with_body(self.renderer(keep_markers).document(
-            blocks,
-            document.has_front_matter(),
-            document.body.len(),
-        ))
+    fn render(&self, document: &Document<'_>, tree: &Tree<'_>, keep_markers: bool) -> String {
+        let renderer = self.renderer(keep_markers);
+        let mut writer =
+            DocumentWriter::new(&renderer, document.has_front_matter(), document.body.len());
+        writer.push(tree);
+        document.with_body(writer.finish())
     }
 
-    /// Renders `blocks` until the output has the same meaning and is stable.
-    fn render_verified(
-        &self,
-        document: &Document<'_>,
-        blocks: &[Block<'_>],
-    ) -> Result<String, Error> {
-        let meaning = semantics::tokens(blocks, self.wrap);
+    /// Renders `tree` until the output has the same meaning and is stable.
+    fn render_verified(&self, document: &Document<'_>, tree: &Tree<'_>) -> Result<String, Error> {
+        let meaning = semantics::tokens(tree, self.wrap);
         // The second pass is usually the last.
-        self.render_verified_passes(document, blocks, &meaning, "", MAX_PASSES)
+        self.render_verified_passes(document, tree, &meaning, "", MAX_PASSES)
     }
 
-    /// Renders `blocks` up to `remaining` passes until the output has the same
+    /// Renders `tree` up to `remaining` passes until the output has the same
     /// `meaning` and stops changing.
     fn render_verified_passes(
         &self,
         document: &Document<'_>,
-        blocks: &[Block<'_>],
+        tree: &Tree<'_>,
         meaning: &[Token<'_>],
         previous: &str,
         remaining: usize,
@@ -323,18 +319,18 @@ impl Formatter {
         // Normalized emphasis markers fail in some unusual combinations. The
         // markers of the input are always valid, so use them as a fallback.
         for keep_markers in [false, true] {
-            let output = self.render(document, blocks, keep_markers);
+            let output = self.render(document, tree, keep_markers);
             if output == previous {
                 return Ok(output);
             }
             let actual = Document::new(&output, self.syntax);
             if actual.front_matter == document.front_matter
-                && let Ok(next_blocks) = parse::parse(&actual.body, self.syntax, true)
-                && semantics::tokens(&next_blocks, self.wrap) == meaning
+                && let Ok(next_tree) = parse::parse(&actual.body, self.syntax, true)
+                && semantics::tokens(&next_tree, self.wrap) == meaning
             {
                 return self.render_verified_passes(
                     document,
-                    &next_blocks,
+                    &next_tree,
                     meaning,
                     &output,
                     remaining - 1,

@@ -2,6 +2,8 @@
 
 use std::fmt::Write;
 
+use pulldown_cmark::Alignment;
+
 use crate::escape::{
     code_fence_len, escape_line_start, is_alert_label, is_thematic_break, push_link_target,
 };
@@ -27,7 +29,8 @@ pub(crate) struct Renderer {
 
 /// The position of a sequence of blocks in the document.
 #[derive(Clone, Copy)]
-struct Context {
+struct Context<'a> {
+    tree: &'a Tree<'a>,
     /// The number of columns to the left of the blocks.
     indent: usize,
     /// True if there are no blank lines between the blocks.
@@ -41,9 +44,10 @@ struct Context {
     after_checkbox: bool,
 }
 
-impl Context {
+impl Context<'_> {
     fn nested(self, indent: usize) -> Self {
         Context {
+            tree: self.tree,
             indent: self.indent + indent,
             tight: false,
             bullet: None,
@@ -51,6 +55,22 @@ impl Context {
             after_checkbox: false,
         }
     }
+}
+
+/// The properties of a block that have an effect on the block after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Previous {
+    Paragraph,
+    List {
+        marker: char,
+    },
+    /// Indented code after one of these blocks can become a part of it.
+    Footnote,
+    DefinitionList,
+    Html,
+    LinkDefinition,
+    Ignored,
+    Other,
 }
 
 /// Reusable scratch buffers shared across a single document render.
@@ -77,13 +97,12 @@ impl RenderScratch<'_> {
     }
 }
 
-/// Renders a document one block at a time.
+/// Renders a document whose tree is available in parts.
 pub(crate) struct DocumentWriter<'a> {
     renderer: &'a Renderer,
-    context: Context,
+    has_front_matter: bool,
     output: String,
-    previous: Option<Block<'a>>,
-    list_marker: Option<char>,
+    previous: Option<Previous>,
     scratch: RenderScratch<'static>,
 }
 
@@ -91,32 +110,32 @@ impl<'a> DocumentWriter<'a> {
     pub(crate) fn new(renderer: &'a Renderer, has_front_matter: bool, input_len: usize) -> Self {
         DocumentWriter {
             renderer,
-            context: Context {
-                indent: 0,
-                tight: false,
-                bullet: None,
-                file_start: !has_front_matter,
-                after_checkbox: false,
-            },
+            has_front_matter,
             output: String::with_capacity(input_len.saturating_add(input_len / 8)),
             previous: None,
-            list_marker: None,
             scratch: RenderScratch::default(),
         }
     }
 
-    pub(crate) fn push(&mut self, block: Block<'a>) {
+    /// Renders the next blocks of the document.
+    pub(crate) fn push(&mut self, tree: &Tree<'_>) {
+        let context = Context {
+            tree,
+            indent: 0,
+            tight: false,
+            bullet: None,
+            file_start: !self.has_front_matter,
+            after_checkbox: false,
+        };
         let mut scratch = std::mem::take(&mut self.scratch).recycle();
-        self.renderer.block_into(
-            &block,
-            self.previous.as_ref(),
-            &mut self.list_marker,
-            self.context,
+        self.renderer.blocks_after(
+            &mut self.previous,
+            &tree.blocks,
+            context,
             &mut self.output,
             &mut scratch,
         );
         self.scratch = scratch.recycle();
-        self.previous = Some(block);
     }
 
     /// Returns the output. It ends with a newline if it is not empty.
@@ -129,118 +148,90 @@ impl<'a> DocumentWriter<'a> {
 }
 
 impl Renderer {
-    /// Renders a document. The output ends with a newline if it is not empty.
-    pub(crate) fn document(
-        &self,
-        blocks: &[Block<'_>],
-        has_front_matter: bool,
-        input_len: usize,
-    ) -> String {
-        let mut writer = DocumentWriter::new(self, has_front_matter, input_len);
-        self.blocks_into(
-            blocks,
-            writer.context,
-            &mut writer.output,
-            &mut RenderScratch::default(),
-        );
-        writer.finish()
-    }
-
-    fn blocks<'a>(
-        &self,
-        blocks: &'a [Block<'a>],
-        context: Context,
-        scratch: &mut RenderScratch<'a>,
-    ) -> String {
-        let mut output = String::new();
-        self.blocks_into(blocks, context, &mut output, scratch);
-        output
-    }
-
     fn blocks_into<'a>(
         &self,
         blocks: &'a [Block<'a>],
-        context: Context,
+        context: Context<'a>,
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
     ) {
-        let mut previous: Option<&Block> = None;
-        let mut list_marker = None;
-        for block in blocks {
-            self.block_into(block, previous, &mut list_marker, context, output, scratch);
-            previous = Some(block);
+        self.blocks_after(&mut None, blocks, context, output, scratch);
+    }
+
+    /// Renders the blocks after `previous`, and replaces it with the last block.
+    fn blocks_after<'a>(
+        &self,
+        previous: &mut Option<Previous>,
+        blocks: &'a [Block<'a>],
+        context: Context<'a>,
+        output: &mut String,
+        scratch: &mut RenderScratch<'a>,
+    ) {
+        for (block, children) in siblings(blocks) {
+            *previous = Some(self.block_into(*previous, block, children, context, output, scratch));
         }
     }
 
-    /// Renders the block after `previous`.
-    ///
-    /// `list_marker` is the marker of `previous`, or `None` if `previous` is not
-    /// a list. This function changes it to the same information for `block`.
     fn block_into<'a>(
         &self,
+        previous: Option<Previous>,
         block: &'a Block<'a>,
-        previous: Option<&Block<'_>>,
-        list_marker: &mut Option<char>,
-        context: Context,
+        children: &'a [Block<'a>],
+        context: Context<'a>,
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
-    ) {
-        let blank_line = match previous {
-            Some(previous) => {
-                let blank_line = match (&previous.kind, &block.kind) {
-                    // A definition cannot interrupt a paragraph.
-                    (BlockKind::Paragraph { .. }, BlockKind::LinkDefinition { .. }) => true,
-                    _ => !context.tight && needs_blank_line(previous, block),
-                };
-                output.push_str(if blank_line { "\n\n" } else { "\n" });
-                blank_line
-            }
-            None => false,
-        };
-        let previous_marker = list_marker.take();
+    ) -> Previous {
+        let blank_line = previous.is_some_and(|previous| {
+            let blank_line = match (previous, &block.kind) {
+                // A definition cannot interrupt a paragraph.
+                (Previous::Paragraph, BlockKind::LinkDefinition(_)) => true,
+                _ => !context.tight && needs_blank_line(previous, block, context.tree),
+            };
+            output.push_str(if blank_line { "\n\n" } else { "\n" });
+            blank_line
+        });
         match &block.kind {
             BlockKind::Paragraph { content, .. } => {
                 let at_line_start = previous.is_some() || !context.after_checkbox;
-                self.paragraph_into(content, context.indent, at_line_start, output, scratch);
+                self.paragraph_into(*content, context, at_line_start, output, scratch);
+                return Previous::Paragraph;
             }
-            BlockKind::Heading(heading) => self.heading_into(heading, output, scratch),
-            BlockKind::Quote { alert, blocks } => {
-                let mut content = self.blocks(blocks, context.nested(2), scratch);
-                if alert.is_none() && is_alert_label(&content) {
-                    content = escape_line_start(&content);
-                }
+            BlockKind::Heading {
+                level,
+                content,
+                closed,
+                attributes,
+            } => {
+                let content = context.tree.content(*content);
+                let attributes = attributes.as_deref();
+                self.heading_into(
+                    *level, content, *closed, attributes, context, output, scratch,
+                );
+            }
+            BlockKind::Quote { alert } => {
+                let mut content = String::new();
+                self.blocks_into(children, context.nested(2), &mut content, scratch);
                 if let Some(label) = alert {
                     output.push_str("> [!");
                     output.push_str(label);
                     output.push(']');
-                    match blocks.first().map(|block| &block.kind) {
-                        None => {}
+                    match children.first().map(|block| &block.kind) {
+                        None => return Previous::Other,
                         // Some lists cannot interrupt a paragraph, and the
                         // parser reads the label as a paragraph.
-                        Some(BlockKind::List(_)) => {
-                            output.push_str("\n>\n");
-                            push_prefixed(output, &content, "> ", "> ");
-                        }
-                        Some(_) => {
-                            output.push('\n');
-                            push_prefixed(output, &content, "> ", "> ");
-                        }
+                        Some(BlockKind::List { .. }) => output.push_str("\n>\n"),
+                        Some(_) => output.push('\n'),
                     }
-                } else {
-                    push_prefixed(output, &content, "> ", "> ");
+                } else if is_alert_label(&content) {
+                    content = escape_line_start(&content);
                 }
+                push_prefixed(output, &content, "> ", "> ");
             }
             BlockKind::Code { info, text } => {
-                // Indented code after one of these blocks can become a part
-                // of that block.
-                let needs_fence = previous.is_some_and(|previous| {
-                    matches!(
-                        previous.kind,
-                        BlockKind::List(_)
-                            | BlockKind::Footnote { .. }
-                            | BlockKind::DefinitionList(_)
-                    )
-                });
+                let needs_fence = matches!(
+                    previous,
+                    Some(Previous::List { .. } | Previous::Footnote | Previous::DefinitionList)
+                );
                 match info {
                     None if !needs_fence => push_prefixed(
                         output,
@@ -248,33 +239,44 @@ impl Renderer {
                         "    ",
                         "    ",
                     ),
-                    _ => push_fenced(output, info.as_deref().unwrap_or_default(), text),
+                    _ => push_fenced(output, info.unwrap_or_default(), text),
                 }
             }
-            BlockKind::Html(html) => output.push_str(html),
-            BlockKind::List(list) => {
+            BlockKind::Html(html) => {
+                output.push_str(html);
+                return Previous::Html;
+            }
+            BlockKind::List { numbering, loose } => {
                 // At the start of an item, a second equal bullet could
                 // become a part of a thematic break.
                 let avoid = match previous {
                     None => context.bullet,
-                    Some(_) => previous_marker,
+                    Some(Previous::List { marker }) => Some(marker),
+                    Some(_) => None,
                 };
-                let marker = self.list_marker(list, avoid);
-                self.list_into(list, marker, context, output, scratch);
-                *list_marker = Some(marker);
+                let marker = self.list_marker(numbering.is_some(), avoid);
+                self.list_into(
+                    children, *numbering, *loose, marker, context, output, scratch,
+                );
+                return Previous::List { marker };
             }
-            BlockKind::Footnote { label, blocks } => {
-                let content = self.blocks(blocks, context.nested(4), scratch);
+            BlockKind::Footnote { label } => {
+                let mut content = String::new();
+                self.blocks_into(children, context.nested(4), &mut content, scratch);
                 let mut prefix = String::with_capacity(label.len() + 5);
                 prefix.push_str("[^");
                 prefix.push_str(label);
                 prefix.push_str("]: ");
                 push_prefixed(output, &content, &prefix, "    ");
+                return Previous::Footnote;
             }
-            BlockKind::DefinitionList(parts) => {
-                self.definition_list_into(parts, context, output, scratch);
+            BlockKind::DefinitionList => {
+                self.definition_list_into(children, context, output, scratch);
+                return Previous::DefinitionList;
             }
-            BlockKind::Table(table) => self.table_into(table, output, scratch),
+            BlockKind::Table { alignments } => {
+                self.table_into(alignments, children, context, output, scratch);
+            }
             BlockKind::Rule => {
                 // `---` can also be front matter, a heading underline, or a
                 // part of the item marker.
@@ -284,19 +286,30 @@ impl Renderer {
                 };
                 output.push_str(if is_ambiguous { "***" } else { "---" });
             }
-            BlockKind::LinkDefinition { label, dest, title } => {
+            BlockKind::LinkDefinition(definition) => {
                 output.push('[');
-                output.push_str(label);
+                output.push_str(&definition.label);
                 output.push_str("]: ");
-                push_link_target(output, dest, title);
+                push_link_target(output, &definition.dest, &definition.title);
+                return Previous::LinkDefinition;
             }
-            BlockKind::Ignored(text) => output.push_str(text),
+            BlockKind::Ignored(text) => {
+                output.push_str(text);
+                return Previous::Ignored;
+            }
+            BlockKind::Item { .. }
+            | BlockKind::Term(_)
+            | BlockKind::Definition
+            | BlockKind::Row { .. }
+            | BlockKind::Cell(_) => unreachable!("the parent renders these blocks"),
         }
+        Previous::Other
     }
 
     fn fill_fragments<'a>(
         &self,
         content: &'a [Inline<'a>],
+        tree: &'a Tree<'a>,
         in_table: bool,
         split_words: bool,
         fragments: &mut Vec<Fragment<'a>>,
@@ -307,23 +320,24 @@ impl Renderer {
             in_table,
             split_words,
         };
-        inline::fragments_into(content, style, fragments);
+        inline::fragments_into(content, &tree.links, style, fragments);
     }
 
     fn paragraph_into<'a>(
         &self,
-        content: &'a [Inline<'a>],
-        indent: usize,
+        content: Content,
+        context: Context<'a>,
         at_line_start: bool,
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
     ) {
         let wrap = match self.wrap {
-            Wrap::Width(width) => Wrap::Width(width.saturating_sub(indent)),
+            Wrap::Width(width) => Wrap::Width(width.saturating_sub(context.indent)),
             wrap => wrap,
         };
         self.fill_fragments(
-            content,
+            context.tree.content(content),
+            context.tree,
             false,
             matches!(wrap, Wrap::Width(_)),
             &mut scratch.fragments,
@@ -338,13 +352,18 @@ impl Renderer {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn heading_into<'a>(
         &self,
-        heading: &'a Heading<'a>,
+        level: u8,
+        content: &'a [Inline<'a>],
+        closed: bool,
+        attributes: Option<&str>,
+        context: Context<'a>,
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
     ) {
-        self.fill_fragments(&heading.content, false, false, &mut scratch.fragments);
+        self.fill_fragments(content, context.tree, false, false, &mut scratch.fragments);
         let mut text = String::new();
         let underline = if layout::single_line_into(&mut text, &scratch.fragments) {
             None
@@ -358,7 +377,7 @@ impl Renderer {
                 true,
                 &mut scratch.layout,
             );
-            Some(if heading.level == 1 { "===" } else { "---" })
+            Some(if level == 1 { "===" } else { "---" })
         };
         if underline.is_none() {
             // Without an escape, these characters would be a closing sequence.
@@ -367,14 +386,14 @@ impl Renderer {
                 text.insert(text.len() - 1, '\\');
             }
         }
-        if let Some(attributes) = &heading.attributes {
-            if let Some(Inline::HardBreak { .. }) = heading.content.last() {
+        if let Some(attributes) = attributes {
+            if let Some((Inline::HardBreak { .. }, _)) = siblings(content).last() {
                 text.push('\n');
             } else if !text.is_empty() {
                 text.push(' ');
             }
             text.push_str(attributes);
-        } else if heading.closed && text.ends_with('}') {
+        } else if closed && text.ends_with('}') {
             // Without the closing sequence, this text would be an attribute.
             text.push_str(" #");
         }
@@ -385,7 +404,7 @@ impl Renderer {
                 output.push_str(underline);
             }
             None => {
-                for _ in 0..heading.level {
+                for _ in 0..level {
                     output.push('#');
                 }
                 if !text.is_empty() {
@@ -397,12 +416,12 @@ impl Renderer {
     }
 
     /// Selects the marker character of a list. The result is not `avoid`.
-    fn list_marker(&self, list: &List<'_>, avoid: Option<char>) -> char {
-        let candidates = match (&list.numbering, self.bullet) {
-            (Some(_), _) => ['.', ')'],
-            (None, Bullet::Dash) => ['-', '*'],
-            (None, Bullet::Asterisk) => ['*', '-'],
-            (None, Bullet::Plus) => ['+', '-'],
+    fn list_marker(&self, is_numbered: bool, avoid: Option<char>) -> char {
+        let candidates = match (is_numbered, self.bullet) {
+            (true, _) => ['.', ')'],
+            (false, Bullet::Dash) => ['-', '*'],
+            (false, Bullet::Asterisk) => ['*', '-'],
+            (false, Bullet::Plus) => ['+', '-'],
         };
         if avoid == Some(candidates[0]) {
             candidates[1]
@@ -411,11 +430,14 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn list_into<'a>(
         &self,
-        list: &'a List<'a>,
+        items: &'a [Block<'a>],
+        numbering: Option<Numbering>,
+        loose: bool,
         marker: char,
-        context: Context,
+        context: Context<'a>,
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
     ) {
@@ -423,12 +445,15 @@ impl Renderer {
         let mut first_prefix = String::new();
         let mut content = String::new();
         let mut check_buf = String::new();
-        for (index, item) in list.items.iter().enumerate() {
+        for (index, (item, children)) in siblings(items).enumerate() {
+            let BlockKind::Item { checked } = item.kind else {
+                unreachable!("the children of a list are items");
+            };
             if index > 0 {
-                output.push_str(if list.loose { "\n\n" } else { "\n" });
+                output.push_str(if loose { "\n\n" } else { "\n" });
             }
             prefix.clear();
-            match &list.numbering {
+            match numbering {
                 None => {
                     prefix.push(marker);
                     prefix.push(' ');
@@ -441,11 +466,11 @@ impl Renderer {
             }
             content.clear();
             self.blocks_into(
-                &item.blocks,
+                children,
                 Context {
-                    tight: !list.loose,
-                    bullet: list.numbering.is_none().then_some(marker),
-                    after_checkbox: item.checked.is_some(),
+                    tight: !loose,
+                    bullet: numbering.is_none().then_some(marker),
+                    after_checkbox: checked.is_some(),
                     ..context.nested(prefix.len())
                 },
                 &mut content,
@@ -453,10 +478,10 @@ impl Renderer {
             );
             // For example, `* **` is a thematic break and not an item.
             let starts_with_text = matches!(
-                item.blocks.first().map(|block| &block.kind),
+                children.first().map(|block| &block.kind),
                 Some(BlockKind::Paragraph { .. })
             );
-            if starts_with_text && item.checked.is_none() {
+            if starts_with_text && checked.is_none() {
                 let first_line = content.split('\n').next().unwrap_or_default();
                 if matches!(prefix.as_bytes()[0], b'-' | b'*' | b'_') {
                     check_buf.clear();
@@ -468,7 +493,7 @@ impl Renderer {
                 }
             }
             let rest = &SPACES[..prefix.len()];
-            if let Some(checked) = item.checked {
+            if let Some(checked) = checked {
                 let checkbox = if checked { "[x]" } else { "[ ]" };
                 if content.is_empty() {
                     output.push_str(&prefix);
@@ -493,67 +518,62 @@ impl Renderer {
 
     fn definition_list_into<'a>(
         &self,
-        parts: &'a [DefinitionPart<'a>],
-        context: Context,
+        parts: &'a [Block<'a>],
+        context: Context<'a>,
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
     ) {
         let mut content = String::new();
-        for (index, part) in parts.iter().enumerate() {
-            match part {
-                DefinitionPart::Term(term_content) => {
+        let mut is_first = true;
+        let mut after_empty = false;
+        for (part, children) in siblings(parts) {
+            if let BlockKind::Term(term) = part.kind {
+                if !is_first {
                     // A blank line after an empty definition ends the list.
-                    let after_empty = index > 0
-                        && matches!(
-                            &parts[index - 1],
-                            DefinitionPart::Definition { blocks, .. } if blocks.is_empty()
-                        );
-                    if index > 0 {
-                        output.push_str(if after_empty { "\n" } else { "\n\n" });
-                    }
-                    self.paragraph_into(term_content, context.indent, true, output, scratch);
+                    output.push_str(if after_empty { "\n" } else { "\n\n" });
                 }
-                DefinitionPart::Definition {
-                    blocks,
-                    blank_before,
-                } => {
-                    output.push_str(if *blank_before { "\n\n" } else { "\n" });
-                    let tight = blocks.iter().any(|block| {
-                        matches!(block.kind, BlockKind::Paragraph { tight: true, .. })
-                    });
-                    let context = Context {
-                        tight,
-                        ..context.nested(2)
-                    };
-                    content.clear();
-                    self.blocks_into(blocks, context, &mut content, scratch);
-                    push_prefixed(output, &content, ": ", "  ");
-                }
+                self.paragraph_into(term, context, true, output, scratch);
+                after_empty = false;
+            } else {
+                output.push_str(if part.blank_before { "\n\n" } else { "\n" });
+                let tight = siblings(children).any(|(block, _)| {
+                    matches!(block.kind, BlockKind::Paragraph { tight: true, .. })
+                });
+                let context = Context {
+                    tight,
+                    ..context.nested(2)
+                };
+                content.clear();
+                self.blocks_into(children, context, &mut content, scratch);
+                push_prefixed(output, &content, ": ", "  ");
+                after_empty = children.is_empty();
             }
+            is_first = false;
         }
     }
 
     fn table_into<'a>(
         &self,
-        table: &'a Table<'a>,
+        alignments: &[Alignment],
+        rows: &'a [Block<'a>],
+        context: Context<'a>,
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
     ) {
-        let num_rows = table.rows.len();
-        let total_cells: usize = table
-            .rows
-            .iter()
-            .map(|row| row.cells.len() + row.extra.len())
-            .sum();
+        // This also counts the rows, but not the cells without a column.
+        let estimated_cells = rows.len();
         let mut buf = table::TableBuf {
-            text: String::with_capacity(total_cells.saturating_mul(8)),
-            cells: Vec::with_capacity(total_cells),
-            row_offsets: Vec::with_capacity(num_rows + 1),
+            text: String::with_capacity(estimated_cells.saturating_mul(8)),
+            cells: Vec::with_capacity(estimated_cells),
+            row_offsets: vec![0],
         };
-        buf.row_offsets.push(0);
-        for row in &table.rows {
-            for cell in &row.cells {
-                self.fill_fragments(cell, true, false, &mut scratch.fragments);
+        for (row, cells) in siblings(rows) {
+            for (cell, _) in siblings(cells) {
+                let BlockKind::Cell(content) = cell.kind else {
+                    unreachable!("the children of a row are cells");
+                };
+                let content = context.tree.content(content);
+                self.fill_fragments(content, context.tree, true, false, &mut scratch.fragments);
                 let start = buf.text.len();
                 if !layout::single_line_into(&mut buf.text, &scratch.fragments) {
                     layout::lines_into(
@@ -574,7 +594,10 @@ impl Renderer {
                 let width = layout::display_width(&buf.text[start..end]);
                 buf.cells.push((start..end, width));
             }
-            for extra in &row.extra {
+            let BlockKind::Row { extra } = &row.kind else {
+                unreachable!("the children of a table are rows");
+            };
+            for extra in extra {
                 let start = buf.text.len();
                 buf.text.push_str(extra);
                 let end = buf.text.len();
@@ -583,21 +606,21 @@ impl Renderer {
             }
             buf.row_offsets.push(buf.cells.len());
         }
-        table::render_into(output, &table.alignments, &buf);
+        table::render_into(output, alignments, &buf);
     }
 }
 
 /// Returns true if there must be a blank line between two adjacent blocks.
-fn needs_blank_line(previous: &Block<'_>, next: &Block<'_>) -> bool {
-    use BlockKind::{Footnote, Html, Ignored, LinkDefinition, Paragraph};
-    match (&previous.kind, &next.kind) {
+fn needs_blank_line(previous: Previous, next: &Block<'_>, tree: &Tree<'_>) -> bool {
+    use BlockKind::{Footnote, Ignored, LinkDefinition, Paragraph};
+    match (previous, &next.kind) {
         // Authors use these without blank lines, so keep the input as it is.
-        (Html(_), _)
-        | (LinkDefinition { .. } | Ignored(_), LinkDefinition { .. } | Ignored(_))
-        | (Footnote { .. }, Footnote { .. }) => next.blank_before,
+        (Previous::Html, _)
+        | (Previous::LinkDefinition | Previous::Ignored, LinkDefinition(_) | Ignored(_))
+        | (Previous::Footnote, Footnote { .. }) => next.blank_before,
         // After a blank line, a tag on its own line would be an HTML block.
-        (LinkDefinition { .. }, Paragraph { content, .. })
-            if matches!(content.first(), Some(Inline::Html(_))) =>
+        (Previous::LinkDefinition, Paragraph { content, .. })
+            if matches!(tree.content(*content).first(), Some(Inline::Html(_))) =>
         {
             next.blank_before
         }

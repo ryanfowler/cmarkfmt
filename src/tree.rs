@@ -1,108 +1,178 @@
 //! The document tree. It holds all information that the output must retain.
+//!
+//! The nodes are in arrays, in which each node comes before its children. Thus,
+//! a tree needs few memory allocations, and it can reuse them.
 
 use std::borrow::Cow;
 
 use pulldown_cmark::{Alignment, LinkType};
 
+#[derive(Default)]
+pub(crate) struct Tree<'a> {
+    /// Each block comes directly before its children.
+    pub(crate) blocks: Vec<Block<'a>>,
+    /// The inline content of all blocks. Each inline comes directly before its
+    /// children.
+    pub(crate) inlines: Vec<Inline<'a>>,
+    pub(crate) links: Vec<Link<'a>>,
+    /// The text that a reader sees, for each [`Inline::Text`]. Only verification
+    /// uses this, so it is empty in other cases.
+    pub(crate) values: Vec<Cow<'a, str>>,
+}
+
+impl<'a> Tree<'a> {
+    pub(crate) fn clear(&mut self) {
+        self.blocks.clear();
+        self.inlines.clear();
+        self.links.clear();
+        self.values.clear();
+    }
+
+    pub(crate) fn content(&self, content: Content) -> &[Inline<'a>] {
+        &self.inlines[content.start as usize..content.end as usize]
+    }
+
+    /// Applies `format` to each fenced code block.
+    pub(crate) fn format_code(&mut self, format: &dyn Fn(&str, &str) -> Option<String>) {
+        for block in &mut self.blocks {
+            if let BlockKind::Code {
+                info: Some(info),
+                text,
+            } = &mut block.kind
+            {
+                let language = info.split_whitespace().next().unwrap_or_default();
+                if let Some(formatted) = format(language, text) {
+                    let mut normalized =
+                        crate::document::normalize_newlines(&formatted).into_owned();
+                    if !normalized.is_empty() && !normalized.ends_with('\n') {
+                        normalized.push('\n');
+                    }
+                    *text = Cow::Owned(normalized);
+                }
+            }
+        }
+    }
+}
+
+/// The position of the inline content of one block in [`Tree::inlines`].
+#[derive(Clone, Copy)]
+pub(crate) struct Content {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+/// A node in an array in which each node comes before its children.
+pub(crate) trait Node {
+    /// The number of nodes below this node. This includes indirect children.
+    fn descendants(&self) -> usize;
+}
+
+/// Returns each of the sibling nodes in `nodes`, and the nodes below it.
+pub(crate) fn siblings<T: Node>(nodes: &[T]) -> impl Iterator<Item = (&T, &[T])> {
+    let mut rest = nodes;
+    std::iter::from_fn(move || {
+        let (node, after) = rest.split_first()?;
+        let (below, after) = after.split_at(node.descendants());
+        rest = after;
+        Some((node, below))
+    })
+}
+
 pub(crate) struct Block<'a> {
     pub(crate) kind: BlockKind<'a>,
     /// True if there is a blank line before this block in the input.
     pub(crate) blank_before: bool,
+    /// See [`Node::descendants`].
+    pub(crate) descendants: u32,
+}
+
+impl Node for Block<'_> {
+    fn descendants(&self) -> usize {
+        self.descendants as usize
+    }
 }
 
 pub(crate) enum BlockKind<'a> {
     Paragraph {
-        content: Vec<Inline<'a>>,
+        content: Content,
         /// True if this is the text of a tight list item.
         tight: bool,
     },
-    Heading(Heading<'a>),
+    Heading {
+        level: u8,
+        content: Content,
+        /// True if the input has a closing sequence of `#` characters.
+        closed: bool,
+        /// The attributes in the input, which include the braces.
+        attributes: Option<Cow<'a, str>>,
+    },
     Quote {
         /// The alert label, for example `NOTE`.
         alert: Option<&'static str>,
-        blocks: Vec<Block<'a>>,
     },
     Code {
         /// The text after the opening fence. `None` for indented code.
-        info: Option<Cow<'a, str>>,
+        info: Option<&'a str>,
         text: Cow<'a, str>,
     },
     Html(Cow<'a, str>),
-    List(List<'a>),
+    /// The children are items.
+    List {
+        numbering: Option<Numbering>,
+        loose: bool,
+    },
+    Item {
+        /// The state of the task list checkbox.
+        checked: Option<bool>,
+    },
     Footnote {
         label: Cow<'a, str>,
-        blocks: Vec<Block<'a>>,
     },
-    DefinitionList(Vec<DefinitionPart<'a>>),
-    Table(Table<'a>),
+    /// The children are terms and definitions.
+    DefinitionList,
+    Term(Content),
+    Definition,
+    /// The children are rows. The first row is the header.
+    Table {
+        alignments: Vec<Alignment>,
+    },
+    /// The children are cells.
+    Row {
+        /// Cells that have no column. The parser ignores them.
+        extra: Vec<Cow<'a, str>>,
+    },
+    Cell(Content),
     Rule,
-    LinkDefinition {
-        label: Cow<'a, str>,
-        dest: Cow<'a, str>,
-        title: Cow<'a, str>,
-    },
+    LinkDefinition(Box<LinkDefinition>),
     /// Input text that the parser ignores. The output contains it verbatim.
-    Ignored(Cow<'a, str>),
+    Ignored(String),
 }
 
-pub(crate) struct Heading<'a> {
-    pub(crate) level: usize,
-    pub(crate) content: Vec<Inline<'a>>,
-    /// The attributes in the input, which include the braces.
-    pub(crate) attributes: Option<Cow<'a, str>>,
-    /// True if the input has a closing sequence of `#` characters.
-    pub(crate) closed: bool,
-}
-
-pub(crate) struct List<'a> {
-    pub(crate) numbering: Option<Numbering>,
-    pub(crate) loose: bool,
-    pub(crate) items: Vec<Item<'a>>,
-}
-
+#[derive(Clone, Copy)]
 pub(crate) struct Numbering {
     pub(crate) start: u64,
     /// True if all items have the same number.
     pub(crate) constant: bool,
 }
 
-pub(crate) struct Item<'a> {
-    /// The state of the task list checkbox.
-    pub(crate) checked: Option<bool>,
-    pub(crate) blocks: Vec<Block<'a>>,
-}
-
-pub(crate) enum DefinitionPart<'a> {
-    Term(Vec<Inline<'a>>),
-    Definition {
-        blocks: Vec<Block<'a>>,
-        blank_before: bool,
-    },
-}
-
-pub(crate) struct Table<'a> {
-    pub(crate) alignments: Vec<Alignment>,
-    /// The first row is the header.
-    pub(crate) rows: Vec<Row<'a>>,
-}
-
-pub(crate) struct Row<'a> {
-    pub(crate) cells: Vec<Vec<Inline<'a>>>,
-    /// Cells that have no column. The parser ignores them.
-    pub(crate) extra: Vec<Cow<'a, str>>,
+#[derive(Debug, PartialEq)]
+pub(crate) struct LinkDefinition {
+    pub(crate) label: String,
+    pub(crate) dest: String,
+    pub(crate) title: String,
 }
 
 pub(crate) enum Inline<'a> {
     Text {
         /// The text as it is in the input, with escapes and entities.
         source: Cow<'a, str>,
-        /// The text that a reader sees. Empty when `need_values` is false.
-        value: Cow<'a, str>,
+        /// The index in [`Tree::values`].
+        value: u32,
     },
     Code {
         text: Cow<'a, str>,
         /// The number of backticks before the text in the input.
-        fence_len: usize,
+        fence_len: u32,
     },
     Html(Cow<'a, str>),
     Math {
@@ -119,9 +189,26 @@ pub(crate) enum Inline<'a> {
         kind: SpanKind,
         /// The delimiter in the input.
         delimiter: &'a str,
-        content: Vec<Inline<'a>>,
+        /// See [`Node::descendants`].
+        descendants: u32,
     },
-    Link(Link<'a>),
+    Link {
+        /// The index in [`Tree::links`].
+        index: u32,
+        /// See [`Node::descendants`].
+        descendants: u32,
+    },
+}
+
+impl Node for Inline<'_> {
+    fn descendants(&self) -> usize {
+        match self {
+            Inline::Span { descendants, .. } | Inline::Link { descendants, .. } => {
+                *descendants as usize
+            }
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,43 +229,4 @@ pub(crate) struct Link<'a> {
     pub(crate) label: Cow<'a, str>,
     /// The complete link as it is in the input.
     pub(crate) source: Cow<'a, str>,
-    pub(crate) content: Vec<Inline<'a>>,
-}
-
-/// Applies `format` to each fenced code block.
-pub(crate) fn format_code(blocks: &mut [Block<'_>], format: &dyn Fn(&str, &str) -> Option<String>) {
-    for block in blocks {
-        match &mut block.kind {
-            BlockKind::Code {
-                info: Some(info),
-                text,
-            } => {
-                let language = info.split_whitespace().next().unwrap_or_default();
-                if let Some(formatted) = format(language, text) {
-                    let mut normalized =
-                        crate::document::normalize_newlines(&formatted).into_owned();
-                    if !normalized.is_empty() && !normalized.ends_with('\n') {
-                        normalized.push('\n');
-                    }
-                    *text = Cow::Owned(normalized);
-                }
-            }
-            BlockKind::Quote { blocks, .. } | BlockKind::Footnote { blocks, .. } => {
-                format_code(blocks, format);
-            }
-            BlockKind::List(list) => {
-                for item in &mut list.items {
-                    format_code(&mut item.blocks, format);
-                }
-            }
-            BlockKind::DefinitionList(parts) => {
-                for part in parts {
-                    if let DefinitionPart::Definition { blocks, .. } = part {
-                        format_code(blocks, format);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 }

@@ -7,7 +7,7 @@ use pulldown_cmark::LinkType;
 use crate::Emphasis;
 use crate::escape::{DelimiterSet, TextSurvey, code_span, escape_delimiters, push_link_target};
 use crate::layout::Fragment;
-use crate::tree::{Inline, Link, SpanKind};
+use crate::tree::{Inline, Link, SpanKind, siblings};
 
 /// The characters that can be a delimiter in one of the syntaxes.
 const DELIMITERS: [char; 5] = ['*', '_', '~', '^', '$'];
@@ -25,9 +25,10 @@ pub(crate) struct Style {
 }
 
 /// Converts all inline content of a paragraph, a heading, or a table cell,
-/// reusing `fragments`.
+/// reusing `fragments`. `links` are the links of the tree.
 pub(crate) fn fragments_into<'a>(
     content: &'a [Inline<'a>],
+    links: &'a [Link<'a>],
     mut style: Style,
     fragments: &mut Vec<Fragment<'a>>,
 ) {
@@ -44,6 +45,7 @@ pub(crate) fn fragments_into<'a>(
         delimiters = DelimiterSet::default();
     }
     let mut writer = Writer {
+        links,
         style,
         delimiters,
         needs_escapes: delimiters.intersects(survey.delimiters()),
@@ -79,15 +81,11 @@ fn contains_url(text: &str) -> bool {
 
 /// Returns true if there is a plain URL that contains or touches a delimiter.
 fn has_fragile_url(content: &[Inline<'_>]) -> bool {
-    content
-        .iter()
-        .enumerate()
-        .any(|(index, inline)| match inline {
-            Inline::Text { source, .. } => {
-                if !contains_url(source) {
-                    return false;
-                }
-                let touches_span = matches!(content.get(index + 1), Some(Inline::Span { .. }));
+    let mut nodes = siblings(content).peekable();
+    while let Some((inline, children)) = nodes.next() {
+        let is_fragile = match inline {
+            Inline::Text { source, .. } if contains_url(source) => {
+                let touches_span = matches!(nodes.peek(), Some((Inline::Span { .. }, _)));
                 let last = source
                     .rsplit(char::is_whitespace)
                     .next()
@@ -97,30 +95,34 @@ fn has_fragile_url(content: &[Inline<'_>]) -> bool {
                         .split_whitespace()
                         .any(|word| contains_url(word) && word.contains(DELIMITERS))
             }
-            Inline::Span { content, .. } => has_fragile_url(content)
-                || content.iter().any(
-                    |inline| matches!(inline, Inline::Text { source, .. } if contains_url(source)),
-                ),
+            Inline::Span { .. } => {
+                has_fragile_url(children)
+                    || siblings(children).any(|(inline, _)| {
+                        matches!(inline, Inline::Text { source, .. } if contains_url(source))
+                    })
+            }
             _ => false,
-        })
+        };
+        if is_fragile {
+            return true;
+        }
+    }
+    false
 }
 
 /// Finds the delimiters that are active in the content, and the properties of its
 /// text. Literal characters need an escape only if they can match one of these
 /// delimiters.
 fn survey_content(content: &[Inline<'_>], delimiters: &mut DelimiterSet, survey: &mut TextSurvey) {
+    // This includes the children of spans and links.
     for inline in content {
         match inline {
             Inline::Text { source, .. } => survey.add(source),
-            Inline::Span { kind, content, .. } => {
-                match kind {
-                    SpanKind::Emphasis | SpanKind::Strong => delimiters.insert_emphasis(),
-                    SpanKind::Strikethrough | SpanKind::Subscript => delimiters.insert_tilde(),
-                    SpanKind::Superscript => delimiters.insert_caret(),
-                }
-                survey_content(content, delimiters, survey);
-            }
-            Inline::Link(link) => survey_content(&link.content, delimiters, survey),
+            Inline::Span { kind, .. } => match kind {
+                SpanKind::Emphasis | SpanKind::Strong => delimiters.insert_emphasis(),
+                SpanKind::Strikethrough | SpanKind::Subscript => delimiters.insert_tilde(),
+                SpanKind::Superscript => delimiters.insert_caret(),
+            },
             Inline::Code { .. } => delimiters.insert_backtick(),
             _ => {}
         }
@@ -128,6 +130,7 @@ fn survey_content(content: &[Inline<'_>], delimiters: &mut DelimiterSet, survey:
 }
 
 struct Writer<'a, 'b> {
+    links: &'a [Link<'a>],
     style: Style,
     delimiters: DelimiterSet,
     /// True if there is a character in the text that is also in `delimiters`.
@@ -140,19 +143,20 @@ struct Writer<'a, 'b> {
 impl<'a> Writer<'a, '_> {
     /// Writes `content`. `next` is the character after the content.
     fn inlines(&mut self, content: &'a [Inline<'a>], next: Option<char>) {
-        for (index, inline) in content.iter().enumerate() {
-            let next = content
-                .get(index + 1)
-                .map_or(next, |inline| self.first_char(inline));
-            self.inline(inline, next);
+        let mut nodes = siblings(content).peekable();
+        while let Some((inline, children)) = nodes.next() {
+            let next = nodes
+                .peek()
+                .map_or(next, |(inline, _)| self.first_char(inline));
+            self.inline(inline, children, next);
         }
     }
 
-    fn inline(&mut self, inline: &'a Inline<'a>, next: Option<char>) {
+    fn inline(&mut self, inline: &'a Inline<'a>, content: &'a [Inline<'a>], next: Option<char>) {
         match inline {
             Inline::Text { source, .. } => self.text(source, next),
             Inline::Code { text, fence_len } => {
-                let fence_len = self.style.keep_markers.then_some(*fence_len);
+                let fence_len = self.style.keep_markers.then_some(*fence_len as usize);
                 self.verbatim(Cow::Owned(code_span(text, fence_len)));
             }
             Inline::Html(html) => self.verbatim(Cow::Borrowed(html)),
@@ -178,9 +182,7 @@ impl<'a> Writer<'a, '_> {
                 self.fragments.push(Fragment::HardBreak { needs_space });
             }
             Inline::Span {
-                kind,
-                delimiter,
-                content,
+                kind, delimiter, ..
             } => {
                 // Next to a word, a delimiter is not valid if it also touches a
                 // different delimiter. Thus, nested spans keep their markers.
@@ -188,12 +190,13 @@ impl<'a> Writer<'a, '_> {
                     .into_iter()
                     .flatten()
                     .any(|neighbor| !is_word_boundary(neighbor));
-                let touches_span = [content.first(), content.last()]
-                    .into_iter()
-                    .flatten()
-                    .any(|inline| matches!(inline, Inline::Span { .. }));
+                let is_span = |inline| matches!(inline, Some(&Inline::Span { .. }));
+                let touches_span = || {
+                    is_span(content.first())
+                        || is_span(siblings(content).last().map(|(inline, _)| inline))
+                };
                 let keep_markers = self.style.keep_markers;
-                self.style.keep_markers |= touches_word && touches_span;
+                self.style.keep_markers |= touches_word && touches_span();
 
                 let delimiter = self.delimiter(*kind, delimiter, next);
                 let first_delim = delimiter.chars().next();
@@ -202,7 +205,7 @@ impl<'a> Writer<'a, '_> {
                 self.solid(delimiter, false);
                 self.style.keep_markers = keep_markers;
             }
-            Inline::Link(link) => self.link(link),
+            Inline::Link { index, .. } => self.link(&self.links[*index as usize], content),
         }
     }
 
@@ -300,7 +303,7 @@ impl<'a> Writer<'a, '_> {
         }
     }
 
-    fn link(&mut self, link: &'a Link<'a>) {
+    fn link(&mut self, link: &'a Link<'a>, content: &'a [Inline<'a>]) {
         let open = if link.image { "![" } else { "[" };
         match link.kind {
             LinkType::Autolink | LinkType::Email | LinkType::WikiLink { .. } => {
@@ -317,7 +320,7 @@ impl<'a> Writer<'a, '_> {
             LinkType::Shortcut | LinkType::ShortcutUnknown => self.words(&link.source),
             LinkType::Inline | LinkType::Reference | LinkType::ReferenceUnknown => {
                 self.solid(Cow::Borrowed(open), false);
-                self.inlines(&link.content, Some(']'));
+                self.inlines(content, Some(']'));
                 if link.kind == LinkType::Inline {
                     let mut suffix = String::with_capacity(link.dest.len() + link.title.len() + 6);
                     suffix.push_str("](");
@@ -400,8 +403,8 @@ impl<'a> Writer<'a, '_> {
                 SpanKind::Emphasis => Some(self.preferred_emphasis()),
                 _ => delimiter.chars().next(),
             },
-            Inline::Link(link) if link.image => Some('!'),
-            Inline::Link(link) => link.source.chars().next(),
+            // This is `!` for an image.
+            Inline::Link { index, .. } => self.links[*index as usize].source.chars().next(),
         }
     }
 
