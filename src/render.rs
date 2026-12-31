@@ -218,9 +218,10 @@ impl Renderer {
                 );
                 match info {
                     None if !needs_fence => {
-                        let text = text.strip_suffix('\n').unwrap_or(text);
                         output.push_str("    ");
-                        push_prefixed(output, text, "    ");
+                        let start = output.len();
+                        output.push_str(text.strip_suffix('\n').unwrap_or(text));
+                        prefix_lines(output, start, "    ", buffer);
                     }
                     _ => push_fenced(output, info.unwrap_or_default(), text),
                 }
@@ -587,31 +588,23 @@ fn needs_blank_line(previous: Previous, next: &Block<'_>, tree: &Tree<'_>) -> bo
 /// Adds a prefix to each line of `output[start..]` but the first, which already
 /// has its prefix. A line without content gets no trailing whitespace.
 fn prefix_lines(output: &mut String, start: usize, prefix: &str, buffer: &mut String) {
-    let first_len = output[start..].find('\n');
-    if first_len.unwrap_or(output.len() - start) == 0 {
-        let before = output[..start].trim_end_matches(' ').len();
-        output.replace_range(before..start, "");
+    let tail_start = output[start..]
+        .find('\n')
+        .map_or(output.len(), |len| start + len);
+    buffer.clear();
+    buffer.push_str(&output[tail_start..]);
+    output.truncate(tail_start);
+    if tail_start == start {
+        output.truncate(output.trim_end_matches(' ').len());
     }
-    if first_len.is_some() {
-        buffer.clear();
-        buffer.push_str(&output[start..]);
-        output.truncate(start);
-        push_prefixed(output, buffer, prefix);
-    }
-}
-
-/// Appends `content` with a prefix on each line but the first. A line without
-/// content gets no trailing whitespace.
-fn push_prefixed(output: &mut String, content: &str, prefix: &str) {
-    for (index, line) in content.split('\n').enumerate() {
-        if index > 0 {
-            output.push('\n');
-            output.push_str(if line.is_empty() {
-                prefix.trim_end()
-            } else {
-                prefix
-            });
-        }
+    // The text in the buffer starts with a line break.
+    for line in buffer.split('\n').skip(1) {
+        output.push('\n');
+        output.push_str(if line.is_empty() {
+            prefix.trim_end()
+        } else {
+            prefix
+        });
         output.push_str(line);
     }
 }
@@ -633,5 +626,24 @@ fn push_fenced(output: &mut String, info: &str, text: &str) {
     }
     for _ in 0..fence_len {
         output.push(marker);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix_lines;
+
+    fn prefixed(output: &str, start: usize) -> String {
+        let mut output = output.to_owned();
+        prefix_lines(&mut output, start, "> ", &mut String::new());
+        output
+    }
+
+    #[test]
+    fn lines_without_content_have_no_trailing_space() {
+        assert_eq!(prefixed("> ", 2), ">");
+        assert_eq!(prefixed("> \nfoo", 2), ">\n> foo");
+        assert_eq!(prefixed("> a\n\nb", 2), "> a\n>\n> b");
+        assert_eq!(prefixed("> \n", 2), ">\n>");
     }
 }
