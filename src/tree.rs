@@ -143,7 +143,7 @@ pub(crate) enum BlockKind<'a> {
     },
     Cell(Content),
     Rule,
-    LinkDefinition(Box<LinkDefinition>),
+    LinkDefinition(Box<LinkDefinition<'a>>),
     /// Input text that the parser ignores. The output contains it verbatim.
     Ignored(String),
 }
@@ -156,9 +156,9 @@ pub(crate) struct Numbering {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct LinkDefinition {
-    pub(crate) label: String,
-    pub(crate) dest: String,
+pub(crate) struct LinkDefinition<'a> {
+    pub(crate) label: Cow<'a, str>,
+    pub(crate) dest: Cow<'a, str>,
     pub(crate) title: String,
 }
 

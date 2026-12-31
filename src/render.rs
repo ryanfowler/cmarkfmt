@@ -464,9 +464,12 @@ impl Renderer {
                 self.blocks_into(children, context, output, buffer);
                 // For example, `* **` is a thematic break and not an item.
                 if starts_with_text && checked.is_none() && numbering.is_none() {
-                    let item = &output.text[item_start..];
-                    let first_line = item.split('\n').next().unwrap_or_default();
-                    if is_thematic_break(first_line) {
+                    let is_break = output.text[start..].starts_with(['-', '*', ' '])
+                        && output.text[item_start..]
+                            .split('\n')
+                            .next()
+                            .is_some_and(is_thematic_break);
+                    if is_break {
                         let content = escape_line_start(&output.text[start..]);
                         output.text.truncate(start);
                         output.text.push_str(&content);
