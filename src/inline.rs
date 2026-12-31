@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use pulldown_cmark::LinkType;
 
 use crate::Emphasis;
-use crate::escape::{DelimiterSet, code_span, escape_delimiters, link_target};
+use crate::escape::{DelimiterSet, code_span, escape_delimiters, push_link_target};
 use crate::layout::Fragment;
 use crate::tree::{Inline, Link, SpanKind};
 
@@ -235,12 +235,13 @@ impl<'a> Writer<'a> {
                 self.solid(Cow::Borrowed(open), false);
                 self.inlines(&link.content, Some(']'));
                 if link.kind == LinkType::Inline {
-                    let target = if link.dest.is_empty() && link.title.is_empty() {
-                        String::new()
-                    } else {
-                        link_target(&link.dest, &link.title)
-                    };
-                    self.verbatim(Cow::Owned(format!("]({target})")));
+                    let mut suffix = String::with_capacity(link.dest.len() + link.title.len() + 6);
+                    suffix.push_str("](");
+                    if !link.dest.is_empty() || !link.title.is_empty() {
+                        push_link_target(&mut suffix, &link.dest, &link.title);
+                    }
+                    suffix.push(')');
+                    self.verbatim(Cow::Owned(suffix));
                 } else {
                     self.solid(Cow::Owned(format!("][{}]", link.label)), false);
                 }

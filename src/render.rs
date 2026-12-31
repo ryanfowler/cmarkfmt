@@ -1,7 +1,9 @@
 //! Converts a document tree into Markdown.
 
+use std::fmt::Write;
+
 use crate::escape::{
-    code_fence, escape_line_start, is_alert_label, is_thematic_break, link_target,
+    code_fence_len, escape_line_start, is_alert_label, is_thematic_break, push_link_target,
 };
 use crate::inline::{self, Style};
 use crate::layout::{self, Fragment};
@@ -10,6 +12,9 @@ use crate::{Bullet, Emphasis, Syntax, Wrap, table};
 
 /// The largest list item number that CommonMark permits.
 const MAX_ITEM_NUMBER: u64 = 999_999_999;
+
+/// Reusable spaces for list item continuation indentation (max prefix is 11 bytes).
+const SPACES: &str = "                ";
 
 pub(crate) struct Renderer {
     pub(crate) syntax: Syntax,
@@ -50,8 +55,14 @@ impl Context {
 
 impl Renderer {
     /// Renders a document. The output ends with a newline if it is not empty.
-    pub(crate) fn document(&self, blocks: &[Block], has_front_matter: bool) -> String {
-        let mut output = self.blocks(
+    pub(crate) fn document(
+        &self,
+        blocks: &[Block],
+        has_front_matter: bool,
+        capacity_hint: usize,
+    ) -> String {
+        let mut output = String::with_capacity(capacity_hint.saturating_add(capacity_hint / 8));
+        self.blocks_into(
             blocks,
             Context {
                 indent: 0,
@@ -60,6 +71,7 @@ impl Renderer {
                 file_start: !has_front_matter,
                 after_checkbox: false,
             },
+            &mut output,
         );
         if !output.is_empty() {
             output.push('\n');
@@ -69,6 +81,11 @@ impl Renderer {
 
     fn blocks(&self, blocks: &[Block], context: Context) -> String {
         let mut output = String::new();
+        self.blocks_into(blocks, context, &mut output);
+        output
+    }
+
+    fn blocks_into(&self, blocks: &[Block], context: Context, output: &mut String) {
         let mut previous: Option<&Block> = None;
         // The marker of the previous block, if that block is a list.
         let mut list_marker = None;
@@ -89,25 +106,34 @@ impl Renderer {
             match &block.kind {
                 BlockKind::Paragraph { content, .. } => {
                     let at_line_start = previous.is_some() || !context.after_checkbox;
-                    output.push_str(&self.paragraph(content, context.indent, at_line_start));
+                    self.paragraph_into(content, context.indent, at_line_start, output);
                 }
-                BlockKind::Heading(heading) => output.push_str(&self.heading(heading)),
+                BlockKind::Heading(heading) => self.heading_into(heading, output),
                 BlockKind::Quote { alert, blocks } => {
                     let mut content = self.blocks(blocks, context.nested(2));
                     if alert.is_none() && is_alert_label(&content) {
                         content = escape_line_start(&content);
                     }
                     if let Some(label) = alert {
-                        let separator = match blocks.first().map(|block| &block.kind) {
-                            None => "",
+                        output.push_str("> [!");
+                        output.push_str(label);
+                        output.push(']');
+                        match blocks.first().map(|block| &block.kind) {
+                            None => {}
                             // Some lists cannot interrupt a paragraph, and the
                             // parser reads the label as a paragraph.
-                            Some(BlockKind::List(_)) => "\n\n",
-                            Some(_) => "\n",
-                        };
-                        content = format!("[!{label}]{separator}{content}");
+                            Some(BlockKind::List(_)) => {
+                                output.push_str("\n>\n");
+                                push_prefixed(output, &content, "> ", "> ");
+                            }
+                            Some(_) => {
+                                output.push('\n');
+                                push_prefixed(output, &content, "> ", "> ");
+                            }
+                        }
+                    } else {
+                        push_prefixed(output, &content, "> ", "> ");
                     }
-                    push_prefixed(&mut output, &content, "> ", "> ");
                 }
                 BlockKind::Code { info, text } => {
                     // Indented code after one of these blocks can become a part
@@ -122,12 +148,12 @@ impl Renderer {
                     });
                     match info {
                         None if !needs_fence => push_prefixed(
-                            &mut output,
+                            output,
                             text.strip_suffix('\n').unwrap_or(text),
                             "    ",
                             "    ",
                         ),
-                        _ => push_fenced(&mut output, info.as_deref().unwrap_or_default(), text),
+                        _ => push_fenced(output, info.as_deref().unwrap_or_default(), text),
                     }
                 }
                 BlockKind::Html(html) => output.push_str(html),
@@ -139,17 +165,21 @@ impl Renderer {
                         Some(_) => previous_marker,
                     };
                     let marker = self.list_marker(list, avoid);
-                    output.push_str(&self.list(list, marker, context));
+                    self.list_into(list, marker, context, output);
                     list_marker = Some(marker);
                 }
                 BlockKind::Footnote { label, blocks } => {
                     let content = self.blocks(blocks, context.nested(4));
-                    push_prefixed(&mut output, &content, &format!("[^{label}]: "), "    ");
+                    let mut prefix = String::with_capacity(label.len() + 5);
+                    prefix.push_str("[^");
+                    prefix.push_str(label);
+                    prefix.push_str("]: ");
+                    push_prefixed(output, &content, &prefix, "    ");
                 }
                 BlockKind::DefinitionList(parts) => {
-                    output.push_str(&self.definition_list(parts, context));
+                    self.definition_list_into(parts, context, output);
                 }
-                BlockKind::Table(table) => output.push_str(&self.table(table)),
+                BlockKind::Table(table) => self.table_into(table, output),
                 BlockKind::Rule => {
                     // `---` can also be front matter, a heading underline, or a
                     // part of the item marker.
@@ -160,13 +190,15 @@ impl Renderer {
                     output.push_str(if is_ambiguous { "***" } else { "---" });
                 }
                 BlockKind::LinkDefinition { label, dest, title } => {
-                    output.push_str(&format!("[{label}]: {}", link_target(dest, title)));
+                    output.push('[');
+                    output.push_str(label);
+                    output.push_str("]: ");
+                    push_link_target(output, dest, title);
                 }
                 BlockKind::Ignored(text) => output.push_str(text),
             }
             previous = Some(block);
         }
-        output
     }
 
     fn fragments<'a>(&self, content: &'a [Inline], in_table: bool) -> Vec<Fragment<'a>> {
@@ -178,28 +210,35 @@ impl Renderer {
         inline::fragments(content, style)
     }
 
-    fn paragraph(&self, content: &[Inline], indent: usize, at_line_start: bool) -> String {
+    fn paragraph_into(
+        &self,
+        content: &[Inline],
+        indent: usize,
+        at_line_start: bool,
+        output: &mut String,
+    ) {
         let wrap = match self.wrap {
             Wrap::Width(width) => Wrap::Width(width.saturating_sub(indent)),
             wrap => wrap,
         };
-        layout::lines(
+        layout::lines_into(
+            output,
             &self.fragments(content, false),
             wrap,
             self.syntax,
             at_line_start,
-        )
+        );
     }
 
-    fn heading(&self, heading: &Heading) -> String {
+    fn heading_into(&self, heading: &Heading, output: &mut String) {
         let fragments = self.fragments(&heading.content, false);
-        let (mut text, underline) = match layout::single_line(&fragments) {
-            Some(text) => (text, None),
+        let mut text = String::new();
+        let underline = if layout::single_line_into(&mut text, &fragments) {
+            None
+        } else {
             // Only a heading with an underline can have more than one line.
-            None => (
-                layout::lines(&fragments, Wrap::Preserve, self.syntax, true),
-                Some(if heading.level == 1 { "===" } else { "---" }),
-            ),
+            layout::lines_into(&mut text, &fragments, Wrap::Preserve, self.syntax, true);
+            Some(if heading.level == 1 { "===" } else { "---" })
         };
         if underline.is_none() {
             // Without an escape, these characters would be a closing sequence.
@@ -220,9 +259,20 @@ impl Renderer {
             text.push_str(" #");
         }
         match underline {
-            Some(underline) => format!("{text}\n{underline}"),
-            None if text.is_empty() => "#".repeat(heading.level),
-            None => format!("{} {text}", "#".repeat(heading.level)),
+            Some(underline) => {
+                output.push_str(&text);
+                output.push('\n');
+                output.push_str(underline);
+            }
+            None => {
+                for _ in 0..heading.level {
+                    output.push('#');
+                }
+                if !text.is_empty() {
+                    output.push(' ');
+                    output.push_str(&text);
+                }
+            }
         }
     }
 
@@ -241,21 +291,29 @@ impl Renderer {
         }
     }
 
-    fn list(&self, list: &List, marker: char, context: Context) -> String {
-        let mut output = String::new();
+    fn list_into(&self, list: &List, marker: char, context: Context, output: &mut String) {
+        let mut prefix = String::with_capacity(12);
+        let mut first_prefix = String::new();
+        let mut content = String::new();
+        let mut check_buf = String::new();
         for (index, item) in list.items.iter().enumerate() {
             if index > 0 {
                 output.push_str(if list.loose { "\n\n" } else { "\n" });
             }
-            let prefix = match &list.numbering {
-                None => format!("{marker} "),
+            prefix.clear();
+            match &list.numbering {
+                None => {
+                    prefix.push(marker);
+                    prefix.push(' ');
+                }
                 Some(numbering) => {
                     let offset = if numbering.constant { 0 } else { index as u64 };
                     let number = numbering.start.saturating_add(offset).min(MAX_ITEM_NUMBER);
-                    format!("{number}{marker} ")
+                    let _ = write!(prefix, "{number}{marker} ");
                 }
-            };
-            let mut content = self.blocks(
+            }
+            content.clear();
+            self.blocks_into(
                 &item.blocks,
                 Context {
                     tight: !list.loose,
@@ -263,38 +321,58 @@ impl Renderer {
                     after_checkbox: item.checked.is_some(),
                     ..context.nested(prefix.len())
                 },
+                &mut content,
             );
             // For example, `* **` is a thematic break and not an item.
             let starts_with_text = matches!(
                 item.blocks.first().map(|block| &block.kind),
                 Some(BlockKind::Paragraph { .. })
             );
-            let first_line = content.split('\n').next().unwrap_or_default();
-            if starts_with_text
-                && item.checked.is_none()
-                && is_thematic_break(&format!("{prefix}{first_line}"))
-            {
-                content = escape_line_start(&content);
+            if starts_with_text && item.checked.is_none() {
+                let first_line = content.split('\n').next().unwrap_or_default();
+                if matches!(prefix.as_bytes()[0], b'-' | b'*' | b'_') {
+                    check_buf.clear();
+                    check_buf.push_str(&prefix);
+                    check_buf.push_str(first_line);
+                    if is_thematic_break(&check_buf) {
+                        content = escape_line_start(&content);
+                    }
+                }
             }
+            let rest = &SPACES[..prefix.len()];
             if let Some(checked) = item.checked {
                 let checkbox = if checked { "[x]" } else { "[ ]" };
-                let separator = match content.is_empty() {
-                    true => "",
-                    false if starts_with_text => " ",
-                    false => "\n",
-                };
-                content = format!("{checkbox}{separator}{content}");
+                if content.is_empty() {
+                    output.push_str(&prefix);
+                    output.push_str(checkbox);
+                } else if starts_with_text {
+                    first_prefix.clear();
+                    first_prefix.push_str(&prefix);
+                    first_prefix.push_str(checkbox);
+                    first_prefix.push(' ');
+                    push_prefixed(output, &content, &first_prefix, rest);
+                } else {
+                    output.push_str(&prefix);
+                    output.push_str(checkbox);
+                    output.push('\n');
+                    push_prefixed(output, &content, rest, rest);
+                }
+            } else {
+                push_prefixed(output, &content, &prefix, rest);
             }
-            push_prefixed(&mut output, &content, &prefix, &" ".repeat(prefix.len()));
         }
-        output
     }
 
-    fn definition_list(&self, parts: &[DefinitionPart], context: Context) -> String {
-        let mut output = String::new();
+    fn definition_list_into(
+        &self,
+        parts: &[DefinitionPart],
+        context: Context,
+        output: &mut String,
+    ) {
+        let mut content = String::new();
         for (index, part) in parts.iter().enumerate() {
             match part {
-                DefinitionPart::Term(content) => {
+                DefinitionPart::Term(term_content) => {
                     // A blank line after an empty definition ends the list.
                     let after_empty = index > 0
                         && matches!(
@@ -304,7 +382,7 @@ impl Renderer {
                     if index > 0 {
                         output.push_str(if after_empty { "\n" } else { "\n\n" });
                     }
-                    output.push_str(&self.paragraph(content, context.indent, true));
+                    self.paragraph_into(term_content, context.indent, true, output);
                 }
                 DefinitionPart::Definition {
                     blocks,
@@ -318,30 +396,53 @@ impl Renderer {
                         tight,
                         ..context.nested(2)
                     };
-                    let content = self.blocks(blocks, context);
-                    push_prefixed(&mut output, &content, ": ", "  ");
+                    content.clear();
+                    self.blocks_into(blocks, context, &mut content);
+                    push_prefixed(output, &content, ": ", "  ");
                 }
             }
         }
-        output
     }
 
-    fn table(&self, table: &Table) -> String {
-        let rows: Vec<Vec<String>> = table
+    fn table_into(&self, table: &Table, output: &mut String) {
+        let num_rows = table.rows.len();
+        let total_cells: usize = table
             .rows
             .iter()
-            .map(|row| {
-                let cells = row.cells.iter().map(|cell| {
-                    let fragments = self.fragments(cell, true);
-                    layout::single_line(&fragments).unwrap_or_else(|| {
-                        layout::lines(&fragments, Wrap::Never, self.syntax, false)
-                            .replace('\n', " ")
-                    })
-                });
-                cells.chain(row.extra.iter().cloned()).collect()
-            })
-            .collect();
-        table::render(&table.alignments, &rows)
+            .map(|row| row.cells.len() + row.extra.len())
+            .sum();
+        let mut buf = table::TableBuf {
+            text: String::with_capacity(total_cells.saturating_mul(8)),
+            cells: Vec::with_capacity(total_cells),
+            row_offsets: Vec::with_capacity(num_rows + 1),
+        };
+        buf.row_offsets.push(0);
+        for row in &table.rows {
+            for cell in &row.cells {
+                let fragments = self.fragments(cell, true);
+                let start = buf.text.len();
+                if !layout::single_line_into(&mut buf.text, &fragments) {
+                    layout::lines_into(&mut buf.text, &fragments, Wrap::Never, self.syntax, false);
+                    if buf.text[start..].contains('\n') {
+                        let replaced = buf.text[start..].replace('\n', " ");
+                        buf.text.truncate(start);
+                        buf.text.push_str(&replaced);
+                    }
+                }
+                let end = buf.text.len();
+                let width = layout::display_width(&buf.text[start..end]);
+                buf.cells.push((start..end, width));
+            }
+            for extra in &row.extra {
+                let start = buf.text.len();
+                buf.text.push_str(extra);
+                let end = buf.text.len();
+                let width = layout::display_width(extra);
+                buf.cells.push((start..end, width));
+            }
+            buf.row_offsets.push(buf.cells.len());
+        }
+        table::render_into(output, &table.alignments, &buf);
     }
 }
 
@@ -382,11 +483,20 @@ fn push_prefixed(output: &mut String, content: &str, first: &str, rest: &str) {
 
 fn push_fenced(output: &mut String, info: &str, text: &str) {
     let marker = if info.contains('`') { '~' } else { '`' };
-    let fence = code_fence(text, marker);
-    let separator = if info.starts_with(marker) { " " } else { "" };
-    output.push_str(&format!("{fence}{separator}{info}\n{text}"));
+    let fence_len = code_fence_len(text, marker);
+    for _ in 0..fence_len {
+        output.push(marker);
+    }
+    if info.starts_with(marker) {
+        output.push(' ');
+    }
+    output.push_str(info);
+    output.push('\n');
+    output.push_str(text);
     if !text.is_empty() && !text.ends_with('\n') {
         output.push('\n');
     }
-    output.push_str(&fence);
+    for _ in 0..fence_len {
+        output.push(marker);
+    }
 }
