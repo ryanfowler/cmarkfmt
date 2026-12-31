@@ -19,6 +19,9 @@ pub(crate) struct Style {
     pub(crate) keep_markers: bool,
     /// True if the content is in a table cell, where `|` needs an escape.
     pub(crate) in_table: bool,
+    /// True if single spaces inside text must be split into separate fragments
+    /// (needed for `Wrap::Width`).
+    pub(crate) split_words: bool,
 }
 
 /// Converts all inline content of a paragraph, a heading, or a table cell,
@@ -48,7 +51,26 @@ pub(crate) fn fragments_into<'a>(
 
 #[inline]
 fn contains_url(text: &str) -> bool {
-    text.len() >= 3 && (text.contains("://") || (text.len() >= 4 && text.contains("www.")))
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let mut i = 0;
+    let limit = bytes.len() - 2;
+    while i < limit {
+        match bytes[i] {
+            b':' if bytes[i + 1] == b'/' && bytes[i + 2] == b'/' => return true,
+            b'w' if i + 3 < bytes.len()
+                && bytes[i + 1] == b'w'
+                && bytes[i + 2] == b'w'
+                && bytes[i + 3] == b'.' =>
+            {
+                return true;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Returns true if there is a plain URL that contains or touches a delimiter.
@@ -183,16 +205,40 @@ impl<'a> Writer<'a, '_> {
                 let bytes = text.as_bytes();
                 let mut start = 0;
                 let mut i = 0;
-                while i < bytes.len() {
-                    if matches!(bytes[i], b' ' | b'\t' | b'\n') {
-                        if i > start {
-                            self.solid(Cow::Borrowed(&text[start..i]), true);
+                if self.style.split_words {
+                    while i < bytes.len() {
+                        if matches!(bytes[i], b' ' | b'\t' | b'\n') {
+                            if i > start {
+                                self.solid(Cow::Borrowed(&text[start..i]), true);
+                            }
+                            self.fragments.push(Fragment::Space);
+                            i += 1;
+                            start = i;
+                        } else {
+                            i += 1;
                         }
-                        self.fragments.push(Fragment::Space);
-                        i += 1;
-                        start = i;
-                    } else {
-                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() {
+                        let split_here = match bytes[i] {
+                            b'\t' | b'\n' => true,
+                            b' ' => {
+                                i == start
+                                    || i + 1 == bytes.len()
+                                    || matches!(bytes[i + 1], b' ' | b'\t' | b'\n')
+                            }
+                            _ => false,
+                        };
+                        if split_here {
+                            if i > start {
+                                self.solid(Cow::Borrowed(&text[start..i]), true);
+                            }
+                            self.fragments.push(Fragment::Space);
+                            i += 1;
+                            start = i;
+                        } else {
+                            i += 1;
+                        }
                     }
                 }
                 if i > start {
