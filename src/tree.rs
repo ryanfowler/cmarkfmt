@@ -227,6 +227,7 @@ pub(crate) struct Link<'a> {
     pub(crate) title: Cow<'a, str>,
     /// The label of a reference link.
     pub(crate) label: Cow<'a, str>,
-    /// The complete link as it is in the input.
+    /// The complete link as it is in the input. This does not include the
+    /// indentation of its lines if the output needs the source.
     pub(crate) source: Cow<'a, str>,
 }
