@@ -226,9 +226,35 @@ impl DelimiterSet {
         self.0 |= Self::BACKTICK;
     }
 
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
     /// Returns true if the sets have a common character.
     pub(crate) fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
+    }
+
+    /// Returns true if `text` contains any byte in this set.
+    pub(crate) fn any_in(self, text: &str) -> bool {
+        if self.0 == 0 {
+            return false;
+        }
+        let has_star = self.0 & Self::STAR != 0;
+        let has_under = self.0 & Self::UNDERSCORE != 0;
+        let has_tilde = self.0 & Self::TILDE != 0;
+        let has_caret = self.0 & Self::CARET != 0;
+        let has_tick = self.0 & Self::BACKTICK != 0;
+        text.as_bytes().chunks(64).any(|chunk| {
+            chunk.iter().fold(false, |found, &b| {
+                found
+                    | (has_star & (b == b'*'))
+                    | (has_under & (b == b'_'))
+                    | (has_tilde & (b == b'~'))
+                    | (has_caret & (b == b'^'))
+                    | (has_tick & (b == b'`'))
+            })
+        })
     }
 
     #[inline]
@@ -250,6 +276,8 @@ pub(crate) struct TextSurvey {
     classes: u8,
     /// The classes that two adjacent characters have.
     pairs: u8,
+    /// True if any text outside a link has two adjacent URL bytes (`/` or `w`).
+    can_have_url: bool,
 }
 
 /// Classes that are not delimiters.
@@ -275,14 +303,25 @@ const TEXT_CLASSES: [u8; 256] = {
 };
 
 impl TextSurvey {
-    /// Adds the properties of `text`.
-    pub(crate) fn add(&mut self, text: &str) {
+    /// Adds the properties of `text`. Set `check_url` to false for text inside
+    /// a link, which cannot be a plain URL.
+    pub(crate) fn add(&mut self, text: &str, check_url: bool) {
+        let mut classes = self.classes;
+        let mut pairs = self.pairs;
         let mut previous = 0;
+        let mut url_pair = 0;
         for &byte in text.as_bytes() {
             let class = TEXT_CLASSES[byte as usize];
-            self.classes |= class;
-            self.pairs |= class & previous;
+            classes |= class;
+            let pair = class & previous;
+            pairs |= pair & !URL;
+            url_pair |= pair;
             previous = class;
+        }
+        self.classes = classes;
+        self.pairs = pairs;
+        if check_url && url_pair & URL != 0 {
+            self.can_have_url = true;
         }
     }
 
@@ -293,13 +332,41 @@ impl TextSurvey {
 
     /// Returns true if there can be a plain URL in the text.
     pub(crate) fn can_have_url(self) -> bool {
-        self.pairs & URL != 0
+        self.can_have_url
     }
 
     /// Returns true if the text has no tabs, no newlines, and no adjacent spaces.
     pub(crate) fn has_single_spaces(self) -> bool {
         self.classes & LINE_SPACE == 0 && self.pairs & SPACE == 0
     }
+}
+
+/// Returns true if `text` has no tabs, no newlines, and no adjacent spaces.
+#[inline]
+pub(crate) fn has_single_spaces(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return true;
+    };
+    if last == b'\t' || last == b'\n' {
+        return false;
+    }
+    let end = bytes.len() - 1;
+    let mut i = 0;
+    while i < end {
+        let chunk_end = (i + 64).min(end);
+        let bad = bytes[i..chunk_end]
+            .iter()
+            .zip(&bytes[i + 1..chunk_end + 1])
+            .fold(false, |bad, (&a, &b)| {
+                bad | (a == b'\t') | (a == b'\n') | ((a == b' ') & (b == b' '))
+            });
+        if bad {
+            return false;
+        }
+        i = chunk_end;
+    }
+    true
 }
 
 /// Escapes each character in `delimiters` that could open or close a span.
@@ -312,7 +379,7 @@ pub(crate) fn escape_delimiters<'a>(
     before: char,
     after: char,
 ) -> Cow<'a, str> {
-    if !text.bytes().any(|b| delimiters.contains_byte(b)) {
+    if !delimiters.any_in(text) {
         return Cow::Borrowed(text);
     }
     let mut output = String::with_capacity(text.len() + 8);

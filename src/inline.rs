@@ -6,10 +6,11 @@ use pulldown_cmark::LinkType;
 
 use crate::Emphasis;
 use crate::escape::{
-    DELIMITERS, DelimiterSet, TextSurvey, escape_delimiters, push_code_span, push_link_target,
+    DELIMITERS, DelimiterSet, TextSurvey, escape_delimiters, has_single_spaces, push_code_span,
+    push_link_target,
 };
 use crate::layout::LineWriter;
-use crate::tree::{Inline, Link, SpanKind, siblings};
+use crate::tree::{Inline, Link, Node, SpanKind, siblings};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Style {
@@ -30,23 +31,31 @@ pub(crate) fn write(
     mut style: Style,
     lines: LineWriter<'_>,
 ) -> bool {
-    let mut delimiters = DelimiterSet::default();
-    let mut survey = TextSurvey::default();
-    survey_content(content, &mut delimiters, &mut survey);
-    // Many Markdown tools make a link from a plain URL. A new delimiter or a
-    // new escape can damage the URL.
-    if survey.can_have_url() && !style.keep_markers && has_fragile_url(content) {
-        style.keep_markers = true;
-    }
-    if style.keep_markers {
-        delimiters = DelimiterSet::default();
-    }
+    let mut delimiters = active_delimiters(content);
+    let (needs_escapes, has_single_spaces) = if delimiters.is_empty() {
+        (false, None)
+    } else {
+        let mut survey = TextSurvey::default();
+        survey_text(content, !style.keep_markers, &mut survey);
+        // Many Markdown tools make a link from a plain URL. A new delimiter or
+        // a new escape can damage the URL.
+        if survey.can_have_url() && !style.keep_markers && has_fragile_url(content) {
+            style.keep_markers = true;
+        }
+        if style.keep_markers {
+            delimiters = DelimiterSet::default();
+        }
+        (
+            delimiters.intersects(survey.delimiters()),
+            Some(survey.has_single_spaces()),
+        )
+    };
     let mut writer = Writer {
         links,
         style,
         delimiters,
-        needs_escapes: delimiters.intersects(survey.delimiters()),
-        has_single_spaces: survey.has_single_spaces(),
+        needs_escapes,
+        has_single_spaces,
         lines,
     };
     writer.inlines(content, None);
@@ -108,14 +117,26 @@ fn has_fragile_url(content: &[Inline<'_>]) -> bool {
     false
 }
 
-/// Finds the delimiters that are active in the content, and the properties of its
-/// text. Literal characters need an escape only if they can match one of these
-/// delimiters.
-fn survey_content(content: &[Inline<'_>], delimiters: &mut DelimiterSet, survey: &mut TextSurvey) {
+/// Surveys all text in `content`. Text inside links is excluded from plain-URL
+/// detection because links cannot be plain URLs.
+fn survey_text(content: &[Inline<'_>], check_url: bool, survey: &mut TextSurvey) {
+    for (inline, children) in siblings(content) {
+        match inline {
+            Inline::Text { source, .. } => survey.add(source, check_url),
+            Inline::Span { .. } => survey_text(children, check_url, survey),
+            Inline::Link { .. } => survey_text(children, false, survey),
+            _ => {}
+        }
+    }
+}
+
+/// Finds the delimiters that are active in the content. Literal characters need
+/// an escape only if they can match one of these delimiters.
+fn active_delimiters(content: &[Inline<'_>]) -> DelimiterSet {
+    let mut delimiters = DelimiterSet::default();
     // This includes the children of spans and links.
     for inline in content {
         match inline {
-            Inline::Text { source, .. } => survey.add(source),
             Inline::Span { kind, .. } => match kind {
                 SpanKind::Emphasis | SpanKind::Strong => delimiters.insert_emphasis(),
                 SpanKind::Strikethrough | SpanKind::Subscript => delimiters.insert_tilde(),
@@ -125,6 +146,7 @@ fn survey_content(content: &[Inline<'_>], delimiters: &mut DelimiterSet, survey:
             _ => {}
         }
     }
+    delimiters
 }
 
 struct Writer<'a, 'o> {
@@ -133,26 +155,33 @@ struct Writer<'a, 'o> {
     delimiters: DelimiterSet,
     /// True if there is a character in the text that is also in `delimiters`.
     needs_escapes: bool,
-    /// True if the text has no tabs, no newlines, and no adjacent spaces.
-    has_single_spaces: bool,
+    /// Whether the surveyed text has no tabs, newlines, or adjacent spaces, or
+    /// `None` if no survey was run and each text node checks itself.
+    has_single_spaces: Option<bool>,
     lines: LineWriter<'o>,
 }
 
 impl<'a> Writer<'a, '_> {
     /// Writes `content`. `next` is the character after the content.
     fn inlines(&mut self, content: &[Inline<'_>], next: Option<char>) {
-        let mut nodes = siblings(content).peekable();
-        while let Some((inline, children)) = nodes.next() {
-            let next = nodes
-                .peek()
-                .map_or(next, |(inline, _)| self.first_char(inline));
-            self.inline(inline, children, next);
+        let mut rest = content;
+        while let Some((inline, after)) = rest.split_first() {
+            let (children, after) = after.split_at(inline.descendants());
+            rest = after;
+            let next_inline = rest.first();
+            self.inline(inline, children, next_inline, next);
         }
     }
 
-    fn inline(&mut self, inline: &Inline<'_>, content: &[Inline<'_>], next: Option<char>) {
+    fn inline(
+        &mut self,
+        inline: &Inline<'_>,
+        content: &[Inline<'_>],
+        next_inline: Option<&Inline<'_>>,
+        outer_next: Option<char>,
+    ) {
         match inline {
-            Inline::Text { source, .. } => self.text(source, next),
+            Inline::Text { source, .. } => self.text(source, next_inline, outer_next),
             Inline::Code { text, fence_len } => {
                 let fence_len = self.style.keep_markers.then_some(*fence_len as usize);
                 self.pipe_escaped(|output| push_code_span(output, text, fence_len));
@@ -160,14 +189,25 @@ impl<'a> Writer<'a, '_> {
             Inline::Html(html) => self.verbatim(html),
             Inline::Math { display, text } => {
                 let delimiter = if *display { "$$" } else { "$" };
-                self.verbatim(&format!("{delimiter}{text}{delimiter}"));
+                self.lines.text(false).push_str(delimiter);
+                if !text.is_empty() {
+                    self.verbatim(text);
+                }
+                self.lines.text(false).push_str(delimiter);
             }
-            Inline::FootnoteReference(label) => self.verbatim(&format!("[^{label}]")),
+            Inline::FootnoteReference(label) => {
+                self.lines.text(false).push_str("[^");
+                if !label.is_empty() {
+                    self.verbatim(label);
+                }
+                self.lines.text(false).push(']');
+            }
             Inline::SoftBreak => self.lines.soft_break(),
             Inline::HardBreak { after_space } => self.lines.hard_break(*after_space),
             Inline::Span {
                 kind, delimiter, ..
             } => {
+                let next = next_inline.map_or(outer_next, |inline| self.first_char(inline));
                 // Next to a word, a delimiter is not valid if it also touches a
                 // different delimiter. Thus, nested spans keep their markers.
                 let touches_word = [self.lines.last_char(), next]
@@ -193,26 +233,36 @@ impl<'a> Writer<'a, '_> {
         }
     }
 
-    fn text(&mut self, source: &str, next: Option<char>) {
-        if !self.needs_escapes && self.has_single_spaces && !self.lines.needs_words() {
+    fn text(&mut self, source: &str, next_inline: Option<&Inline<'_>>, outer_next: Option<char>) {
+        let text = if self.needs_escapes {
+            // The start and the end of a paragraph are the same as whitespace.
+            let before = self.lines.last_char().unwrap_or(' ');
+            let after = next_inline
+                .map_or(outer_next, |inline| self.first_char(inline))
+                .unwrap_or(' ');
+            escape_delimiters(source, self.delimiters, before, after)
+        } else {
+            Cow::Borrowed(source)
+        };
+        if !self.lines.needs_words()
+            && self
+                .has_single_spaces
+                .unwrap_or_else(|| has_single_spaces(&text))
+        {
             // Only the spaces at the ends can be next to a line break.
-            let without_start = source.strip_prefix(' ').unwrap_or(source);
-            if without_start.len() < source.len() {
+            let without_start = text.strip_prefix(' ').unwrap_or(&text);
+            if without_start.len() < text.len() {
                 self.lines.space();
             }
-            let text = without_start.strip_suffix(' ').unwrap_or(without_start);
-            if !text.is_empty() {
-                self.lines.text(true).push_str(text);
+            let inner = without_start.strip_suffix(' ').unwrap_or(without_start);
+            if !inner.is_empty() {
+                self.lines.text(true).push_str(inner);
             }
-            if text.len() < without_start.len() {
+            if inner.len() < without_start.len() {
                 self.lines.space();
             }
             return;
         }
-        // The start and the end of a paragraph are the same as whitespace.
-        let before = self.lines.last_char().unwrap_or(' ');
-        let after = next.unwrap_or(' ');
-        let text = escape_delimiters(source, self.delimiters, before, after);
         let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n');
         let bytes = text.as_bytes();
         let mut i = 0;
