@@ -54,40 +54,96 @@ impl Context {
 }
 
 /// Reusable scratch buffers shared across a single document render.
+#[derive(Default)]
 struct RenderScratch<'a> {
     fragments: Vec<Fragment<'a>>,
     layout: LayoutScratch,
 }
 
-impl Renderer {
-    /// Renders a document. The output ends with a newline if it is not empty.
-    pub(crate) fn document<'a>(
-        &self,
-        blocks: &'a [Block<'a>],
-        has_front_matter: bool,
-        capacity_hint: usize,
-    ) -> String {
-        let mut output = String::with_capacity(capacity_hint.saturating_add(capacity_hint / 8));
-        let mut scratch = RenderScratch {
-            fragments: Vec::new(),
-            layout: LayoutScratch::default(),
-        };
-        self.blocks_into(
-            blocks,
-            Context {
+impl RenderScratch<'_> {
+    /// Keeps the memory of the buffers, but not their content. Thus, the result
+    /// can hold text with a different lifetime.
+    fn recycle<'b>(mut self) -> RenderScratch<'b> {
+        self.fragments.clear();
+        RenderScratch {
+            // The standard library reuses the memory of the vector.
+            fragments: self
+                .fragments
+                .into_iter()
+                .map(|_| unreachable!("the vector is empty"))
+                .collect(),
+            layout: self.layout,
+        }
+    }
+}
+
+/// Renders a document one block at a time.
+pub(crate) struct DocumentWriter<'a> {
+    renderer: &'a Renderer,
+    context: Context,
+    output: String,
+    previous: Option<Block<'a>>,
+    list_marker: Option<char>,
+    scratch: RenderScratch<'static>,
+}
+
+impl<'a> DocumentWriter<'a> {
+    pub(crate) fn new(renderer: &'a Renderer, has_front_matter: bool, input_len: usize) -> Self {
+        DocumentWriter {
+            renderer,
+            context: Context {
                 indent: 0,
                 tight: false,
                 bullet: None,
                 file_start: !has_front_matter,
                 after_checkbox: false,
             },
-            &mut output,
+            output: String::with_capacity(input_len.saturating_add(input_len / 8)),
+            previous: None,
+            list_marker: None,
+            scratch: RenderScratch::default(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, block: Block<'a>) {
+        let mut scratch = std::mem::take(&mut self.scratch).recycle();
+        self.renderer.block_into(
+            &block,
+            self.previous.as_ref(),
+            &mut self.list_marker,
+            self.context,
+            &mut self.output,
             &mut scratch,
         );
-        if !output.is_empty() {
-            output.push('\n');
+        self.scratch = scratch.recycle();
+        self.previous = Some(block);
+    }
+
+    /// Returns the output. It ends with a newline if it is not empty.
+    pub(crate) fn finish(mut self) -> String {
+        if !self.output.is_empty() {
+            self.output.push('\n');
         }
-        output
+        self.output
+    }
+}
+
+impl Renderer {
+    /// Renders a document. The output ends with a newline if it is not empty.
+    pub(crate) fn document(
+        &self,
+        blocks: &[Block<'_>],
+        has_front_matter: bool,
+        input_len: usize,
+    ) -> String {
+        let mut writer = DocumentWriter::new(self, has_front_matter, input_len);
+        self.blocks_into(
+            blocks,
+            writer.context,
+            &mut writer.output,
+            &mut RenderScratch::default(),
+        );
+        writer.finish()
     }
 
     fn blocks<'a>(
@@ -109,117 +165,132 @@ impl Renderer {
         scratch: &mut RenderScratch<'a>,
     ) {
         let mut previous: Option<&Block> = None;
-        // The marker of the previous block, if that block is a list.
         let mut list_marker = None;
         for block in blocks {
-            let blank_line = match previous {
-                Some(previous) => {
-                    let blank_line = match (&previous.kind, &block.kind) {
-                        // A definition cannot interrupt a paragraph.
-                        (BlockKind::Paragraph { .. }, BlockKind::LinkDefinition { .. }) => true,
-                        _ => !context.tight && needs_blank_line(previous, block),
-                    };
-                    output.push_str(if blank_line { "\n\n" } else { "\n" });
-                    blank_line
-                }
-                None => false,
-            };
-            let previous_marker = list_marker.take();
-            match &block.kind {
-                BlockKind::Paragraph { content, .. } => {
-                    let at_line_start = previous.is_some() || !context.after_checkbox;
-                    self.paragraph_into(content, context.indent, at_line_start, output, scratch);
-                }
-                BlockKind::Heading(heading) => self.heading_into(heading, output, scratch),
-                BlockKind::Quote { alert, blocks } => {
-                    let mut content = self.blocks(blocks, context.nested(2), scratch);
-                    if alert.is_none() && is_alert_label(&content) {
-                        content = escape_line_start(&content);
-                    }
-                    if let Some(label) = alert {
-                        output.push_str("> [!");
-                        output.push_str(label);
-                        output.push(']');
-                        match blocks.first().map(|block| &block.kind) {
-                            None => {}
-                            // Some lists cannot interrupt a paragraph, and the
-                            // parser reads the label as a paragraph.
-                            Some(BlockKind::List(_)) => {
-                                output.push_str("\n>\n");
-                                push_prefixed(output, &content, "> ", "> ");
-                            }
-                            Some(_) => {
-                                output.push('\n');
-                                push_prefixed(output, &content, "> ", "> ");
-                            }
-                        }
-                    } else {
-                        push_prefixed(output, &content, "> ", "> ");
-                    }
-                }
-                BlockKind::Code { info, text } => {
-                    // Indented code after one of these blocks can become a part
-                    // of that block.
-                    let needs_fence = previous.is_some_and(|previous| {
-                        matches!(
-                            previous.kind,
-                            BlockKind::List(_)
-                                | BlockKind::Footnote { .. }
-                                | BlockKind::DefinitionList(_)
-                        )
-                    });
-                    match info {
-                        None if !needs_fence => push_prefixed(
-                            output,
-                            text.strip_suffix('\n').unwrap_or(text),
-                            "    ",
-                            "    ",
-                        ),
-                        _ => push_fenced(output, info.as_deref().unwrap_or_default(), text),
-                    }
-                }
-                BlockKind::Html(html) => output.push_str(html),
-                BlockKind::List(list) => {
-                    // At the start of an item, a second equal bullet could
-                    // become a part of a thematic break.
-                    let avoid = match previous {
-                        None => context.bullet,
-                        Some(_) => previous_marker,
-                    };
-                    let marker = self.list_marker(list, avoid);
-                    self.list_into(list, marker, context, output, scratch);
-                    list_marker = Some(marker);
-                }
-                BlockKind::Footnote { label, blocks } => {
-                    let content = self.blocks(blocks, context.nested(4), scratch);
-                    let mut prefix = String::with_capacity(label.len() + 5);
-                    prefix.push_str("[^");
-                    prefix.push_str(label);
-                    prefix.push_str("]: ");
-                    push_prefixed(output, &content, &prefix, "    ");
-                }
-                BlockKind::DefinitionList(parts) => {
-                    self.definition_list_into(parts, context, output, scratch);
-                }
-                BlockKind::Table(table) => self.table_into(table, output, scratch),
-                BlockKind::Rule => {
-                    // `---` can also be front matter, a heading underline, or a
-                    // part of the item marker.
-                    let is_ambiguous = match previous {
-                        Some(_) => !blank_line,
-                        None => context.file_start || context.bullet == Some('-'),
-                    };
-                    output.push_str(if is_ambiguous { "***" } else { "---" });
-                }
-                BlockKind::LinkDefinition { label, dest, title } => {
-                    output.push('[');
-                    output.push_str(label);
-                    output.push_str("]: ");
-                    push_link_target(output, dest, title);
-                }
-                BlockKind::Ignored(text) => output.push_str(text),
-            }
+            self.block_into(block, previous, &mut list_marker, context, output, scratch);
             previous = Some(block);
+        }
+    }
+
+    /// Renders the block after `previous`.
+    ///
+    /// If `previous` is a list, `list_marker` is its marker. This function
+    /// replaces it with the marker of `block`.
+    fn block_into<'a>(
+        &self,
+        block: &'a Block<'a>,
+        previous: Option<&Block<'_>>,
+        list_marker: &mut Option<char>,
+        context: Context,
+        output: &mut String,
+        scratch: &mut RenderScratch<'a>,
+    ) {
+        let blank_line = match previous {
+            Some(previous) => {
+                let blank_line = match (&previous.kind, &block.kind) {
+                    // A definition cannot interrupt a paragraph.
+                    (BlockKind::Paragraph { .. }, BlockKind::LinkDefinition { .. }) => true,
+                    _ => !context.tight && needs_blank_line(previous, block),
+                };
+                output.push_str(if blank_line { "\n\n" } else { "\n" });
+                blank_line
+            }
+            None => false,
+        };
+        let previous_marker = list_marker.take();
+        match &block.kind {
+            BlockKind::Paragraph { content, .. } => {
+                let at_line_start = previous.is_some() || !context.after_checkbox;
+                self.paragraph_into(content, context.indent, at_line_start, output, scratch);
+            }
+            BlockKind::Heading(heading) => self.heading_into(heading, output, scratch),
+            BlockKind::Quote { alert, blocks } => {
+                let mut content = self.blocks(blocks, context.nested(2), scratch);
+                if alert.is_none() && is_alert_label(&content) {
+                    content = escape_line_start(&content);
+                }
+                if let Some(label) = alert {
+                    output.push_str("> [!");
+                    output.push_str(label);
+                    output.push(']');
+                    match blocks.first().map(|block| &block.kind) {
+                        None => {}
+                        // Some lists cannot interrupt a paragraph, and the
+                        // parser reads the label as a paragraph.
+                        Some(BlockKind::List(_)) => {
+                            output.push_str("\n>\n");
+                            push_prefixed(output, &content, "> ", "> ");
+                        }
+                        Some(_) => {
+                            output.push('\n');
+                            push_prefixed(output, &content, "> ", "> ");
+                        }
+                    }
+                } else {
+                    push_prefixed(output, &content, "> ", "> ");
+                }
+            }
+            BlockKind::Code { info, text } => {
+                // Indented code after one of these blocks can become a part
+                // of that block.
+                let needs_fence = previous.is_some_and(|previous| {
+                    matches!(
+                        previous.kind,
+                        BlockKind::List(_)
+                            | BlockKind::Footnote { .. }
+                            | BlockKind::DefinitionList(_)
+                    )
+                });
+                match info {
+                    None if !needs_fence => push_prefixed(
+                        output,
+                        text.strip_suffix('\n').unwrap_or(text),
+                        "    ",
+                        "    ",
+                    ),
+                    _ => push_fenced(output, info.as_deref().unwrap_or_default(), text),
+                }
+            }
+            BlockKind::Html(html) => output.push_str(html),
+            BlockKind::List(list) => {
+                // At the start of an item, a second equal bullet could
+                // become a part of a thematic break.
+                let avoid = match previous {
+                    None => context.bullet,
+                    Some(_) => previous_marker,
+                };
+                let marker = self.list_marker(list, avoid);
+                self.list_into(list, marker, context, output, scratch);
+                *list_marker = Some(marker);
+            }
+            BlockKind::Footnote { label, blocks } => {
+                let content = self.blocks(blocks, context.nested(4), scratch);
+                let mut prefix = String::with_capacity(label.len() + 5);
+                prefix.push_str("[^");
+                prefix.push_str(label);
+                prefix.push_str("]: ");
+                push_prefixed(output, &content, &prefix, "    ");
+            }
+            BlockKind::DefinitionList(parts) => {
+                self.definition_list_into(parts, context, output, scratch);
+            }
+            BlockKind::Table(table) => self.table_into(table, output, scratch),
+            BlockKind::Rule => {
+                // `---` can also be front matter, a heading underline, or a
+                // part of the item marker.
+                let is_ambiguous = match previous {
+                    Some(_) => !blank_line,
+                    None => context.file_start || context.bullet == Some('-'),
+                };
+                output.push_str(if is_ambiguous { "***" } else { "---" });
+            }
+            BlockKind::LinkDefinition { label, dest, title } => {
+                output.push('[');
+                output.push_str(label);
+                output.push_str("]: ");
+                push_link_target(output, dest, title);
+            }
+            BlockKind::Ignored(text) => output.push_str(text),
         }
     }
 
