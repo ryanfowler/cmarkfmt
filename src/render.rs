@@ -8,7 +8,7 @@ use crate::escape::{
     code_fence_len, escape_line_start, is_alert_label, is_thematic_break, push_link_target,
 };
 use crate::inline::{self, Style};
-use crate::layout::{self, Fragment, LayoutScratch};
+use crate::layout::{self, LineWriter};
 use crate::tree::*;
 use crate::{Bullet, Emphasis, Syntax, Wrap, table};
 
@@ -73,37 +73,14 @@ enum Previous {
     Other,
 }
 
-/// Reusable scratch buffers shared across a single document render.
-#[derive(Default)]
-struct RenderScratch<'a> {
-    fragments: Vec<Fragment<'a>>,
-    layout: LayoutScratch,
-}
-
-impl RenderScratch<'_> {
-    /// Keeps the memory of the buffers, but not their content. Thus, the result
-    /// can hold text with a different lifetime.
-    fn recycle<'b>(mut self) -> RenderScratch<'b> {
-        self.fragments.clear();
-        RenderScratch {
-            // The standard library reuses the memory of the vector.
-            fragments: self
-                .fragments
-                .into_iter()
-                .map(|_| unreachable!("the vector is empty"))
-                .collect(),
-            layout: self.layout,
-        }
-    }
-}
-
 /// Renders a document whose tree is available in parts.
 pub(crate) struct DocumentWriter<'a> {
     renderer: &'a Renderer,
     has_front_matter: bool,
     output: String,
     previous: Option<Previous>,
-    scratch: RenderScratch<'static>,
+    /// Memory for temporary text.
+    buffer: String,
 }
 
 impl<'a> DocumentWriter<'a> {
@@ -113,7 +90,7 @@ impl<'a> DocumentWriter<'a> {
             has_front_matter,
             output: String::with_capacity(input_len.saturating_add(input_len / 8)),
             previous: None,
-            scratch: RenderScratch::default(),
+            buffer: String::new(),
         }
     }
 
@@ -127,15 +104,13 @@ impl<'a> DocumentWriter<'a> {
             file_start: !self.has_front_matter,
             after_checkbox: false,
         };
-        let mut scratch = std::mem::take(&mut self.scratch).recycle();
         self.renderer.blocks_after(
             &mut self.previous,
             &tree.blocks,
             context,
             &mut self.output,
-            &mut scratch,
+            &mut self.buffer,
         );
-        self.scratch = scratch.recycle();
     }
 
     /// Returns the output. It ends with a newline if it is not empty.
@@ -153,9 +128,9 @@ impl Renderer {
         blocks: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut String,
-        scratch: &mut RenderScratch<'a>,
+        buffer: &mut String,
     ) {
-        self.blocks_after(&mut None, blocks, context, output, scratch);
+        self.blocks_after(&mut None, blocks, context, output, buffer);
     }
 
     /// Renders the blocks after `previous`, and replaces it with the last block.
@@ -165,10 +140,10 @@ impl Renderer {
         blocks: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut String,
-        scratch: &mut RenderScratch<'a>,
+        buffer: &mut String,
     ) {
         for (block, children) in siblings(blocks) {
-            *previous = Some(self.block_into(*previous, block, children, context, output, scratch));
+            *previous = Some(self.block_into(*previous, block, children, context, output, buffer));
         }
     }
 
@@ -179,7 +154,7 @@ impl Renderer {
         children: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut String,
-        scratch: &mut RenderScratch<'a>,
+        buffer: &mut String,
     ) -> Previous {
         let blank_line = previous.is_some_and(|previous| {
             let blank_line = match (previous, &block.kind) {
@@ -193,7 +168,7 @@ impl Renderer {
         match &block.kind {
             BlockKind::Paragraph { content, .. } => {
                 let at_line_start = previous.is_some() || !context.after_checkbox;
-                self.paragraph_into(*content, context, at_line_start, output, scratch);
+                self.paragraph_into(*content, context, at_line_start, output, buffer);
                 return Previous::Paragraph;
             }
             BlockKind::Heading {
@@ -205,12 +180,18 @@ impl Renderer {
                 let content = context.tree.content(*content);
                 let attributes = attributes.as_deref();
                 self.heading_into(
-                    *level, content, *closed, attributes, context, output, scratch,
+                    *level,
+                    content,
+                    *closed,
+                    attributes,
+                    context.tree,
+                    output,
+                    buffer,
                 );
             }
             BlockKind::Quote { alert } => {
                 let mut content = String::new();
-                self.blocks_into(children, context.nested(2), &mut content, scratch);
+                self.blocks_into(children, context.nested(2), &mut content, buffer);
                 if let Some(label) = alert {
                     output.push_str("> [!");
                     output.push_str(label);
@@ -256,13 +237,13 @@ impl Renderer {
                 };
                 let marker = self.list_marker(numbering.is_some(), avoid);
                 self.list_into(
-                    children, *numbering, *loose, marker, context, output, scratch,
+                    children, *numbering, *loose, marker, context, output, buffer,
                 );
                 return Previous::List { marker };
             }
             BlockKind::Footnote { label } => {
                 let mut content = String::new();
-                self.blocks_into(children, context.nested(4), &mut content, scratch);
+                self.blocks_into(children, context.nested(4), &mut content, buffer);
                 let mut prefix = String::with_capacity(label.len() + 5);
                 prefix.push_str("[^");
                 prefix.push_str(label);
@@ -271,11 +252,11 @@ impl Renderer {
                 return Previous::Footnote;
             }
             BlockKind::DefinitionList => {
-                self.definition_list_into(children, context, output, scratch);
+                self.definition_list_into(children, context, output, buffer);
                 return Previous::DefinitionList;
             }
             BlockKind::Table { alignments } => {
-                self.table_into(alignments, children, context, output, scratch);
+                self.table_into(alignments, children, context, output, buffer);
             }
             BlockKind::Rule => {
                 // `---` can also be front matter, a heading underline, or a
@@ -306,112 +287,106 @@ impl Renderer {
         Previous::Other
     }
 
-    fn fill_fragments<'a>(
+    /// Appends inline content to `output`. Returns true if the content has no line
+    /// breaks that must stay.
+    #[allow(clippy::too_many_arguments)]
+    fn content_into(
         &self,
-        content: &'a [Inline<'a>],
-        tree: &'a Tree<'a>,
+        content: &[Inline<'_>],
+        tree: &Tree<'_>,
+        wrap: Wrap,
+        at_line_start: bool,
         in_table: bool,
-        split_words: bool,
-        fragments: &mut Vec<Fragment<'a>>,
-    ) {
+        output: &mut String,
+        buffer: &mut String,
+    ) -> bool {
         let style = Style {
             emphasis: self.emphasis,
             keep_markers: self.keep_markers,
             in_table,
-            split_words,
         };
-        inline::fragments_into(content, &tree.links, style, fragments);
+        let lines = LineWriter::new(output, buffer, wrap, self.syntax, at_line_start);
+        inline::write(content, &tree.links, style, lines)
     }
 
-    fn paragraph_into<'a>(
+    fn paragraph_into(
         &self,
         content: Content,
-        context: Context<'a>,
+        context: Context<'_>,
         at_line_start: bool,
         output: &mut String,
-        scratch: &mut RenderScratch<'a>,
+        buffer: &mut String,
     ) {
-        let wrap = match self.wrap {
-            Wrap::Width(width) => Wrap::Width(width.saturating_sub(context.indent)),
-            wrap => wrap,
-        };
-        self.fill_fragments(
-            context.tree.content(content),
-            context.tree,
-            false,
-            matches!(wrap, Wrap::Width(_)),
-            &mut scratch.fragments,
-        );
-        layout::lines_into(
-            output,
-            &scratch.fragments,
-            wrap,
-            self.syntax,
-            at_line_start,
-            &mut scratch.layout,
-        );
+        let tree = context.tree;
+        let content = tree.content(content);
+        let mut wrap = self.wrap;
+        if let Wrap::Width(width) = wrap {
+            wrap = Wrap::Width(width.saturating_sub(context.indent));
+            // Most paragraphs start with a word, which cannot be fragile.
+            let starts_with_word = matches!(
+                content.first(),
+                Some(Inline::Text { source, .. }) if source.starts_with(char::is_alphanumeric)
+            );
+            if at_line_start && !starts_with_word {
+                let mut line = String::new();
+                self.content_into(content, tree, Wrap::Never, false, false, &mut line, buffer);
+                if layout::is_fragile(&line) {
+                    wrap = Wrap::Preserve;
+                }
+            }
+        }
+        self.content_into(content, tree, wrap, at_line_start, false, output, buffer);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn heading_into<'a>(
+    fn heading_into(
         &self,
         level: u8,
-        content: &'a [Inline<'a>],
+        content: &[Inline<'_>],
         closed: bool,
         attributes: Option<&str>,
-        context: Context<'a>,
+        tree: &Tree<'_>,
         output: &mut String,
-        scratch: &mut RenderScratch<'a>,
+        buffer: &mut String,
     ) {
-        self.fill_fragments(content, context.tree, false, false, &mut scratch.fragments);
-        let mut text = String::new();
-        let underline = if layout::single_line_into(&mut text, &scratch.fragments) {
-            None
-        } else {
-            // Only a heading with an underline can have more than one line.
-            layout::lines_into(
-                &mut text,
-                &scratch.fragments,
-                Wrap::Preserve,
-                self.syntax,
-                true,
-                &mut scratch.layout,
-            );
-            Some(if level == 1 { "===" } else { "---" })
-        };
-        if underline.is_none() {
+        let start = output.len();
+        for _ in 0..level {
+            output.push('#');
+        }
+        output.push(' ');
+        let mut text_start = output.len();
+        let is_single_line =
+            self.content_into(content, tree, Wrap::Never, false, false, output, buffer);
+        if is_single_line {
             // Without an escape, these characters would be a closing sequence.
+            let text = &output[text_start..];
             let before = text.trim_end_matches('#');
             if before.len() < text.len() && (before.is_empty() || before.ends_with(' ')) {
-                text.insert(text.len() - 1, '\\');
+                output.insert(output.len() - 1, '\\');
             }
+        } else {
+            // Only a heading with an underline can have more than one line.
+            output.truncate(start);
+            text_start = start;
+            self.content_into(content, tree, Wrap::Preserve, true, false, output, buffer);
         }
+        let is_empty = output.len() == text_start;
         if let Some(attributes) = attributes {
             if let Some((Inline::HardBreak { .. }, _)) = siblings(content).last() {
-                text.push('\n');
-            } else if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(attributes);
-        } else if closed && text.ends_with('}') {
-            // Without the closing sequence, this text would be an attribute.
-            text.push_str(" #");
-        }
-        match underline {
-            Some(underline) => {
-                output.push_str(&text);
                 output.push('\n');
-                output.push_str(underline);
+            } else if !is_empty {
+                output.push(' ');
             }
-            None => {
-                for _ in 0..level {
-                    output.push('#');
-                }
-                if !text.is_empty() {
-                    output.push(' ');
-                    output.push_str(&text);
-                }
-            }
+            output.push_str(attributes);
+        } else if closed && output[text_start..].ends_with('}') {
+            // Without the closing sequence, this text would be an attribute.
+            output.push_str(" #");
+        } else if is_empty && is_single_line {
+            // Remove the space after the marker.
+            output.pop();
+        }
+        if !is_single_line {
+            output.push_str(if level == 1 { "\n===" } else { "\n---" });
         }
     }
 
@@ -439,7 +414,7 @@ impl Renderer {
         marker: char,
         context: Context<'a>,
         output: &mut String,
-        scratch: &mut RenderScratch<'a>,
+        buffer: &mut String,
     ) {
         let mut prefix = String::with_capacity(12);
         let mut first_prefix = String::new();
@@ -474,7 +449,7 @@ impl Renderer {
                     ..context.nested(prefix.len())
                 },
                 &mut content,
-                scratch,
+                buffer,
             );
             // For example, `* **` is a thematic break and not an item.
             let starts_with_text = matches!(
@@ -521,7 +496,7 @@ impl Renderer {
         parts: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut String,
-        scratch: &mut RenderScratch<'a>,
+        buffer: &mut String,
     ) {
         let mut content = String::new();
         let mut is_first = true;
@@ -532,7 +507,7 @@ impl Renderer {
                     // A blank line after an empty definition ends the list.
                     output.push_str(if after_empty { "\n" } else { "\n\n" });
                 }
-                self.paragraph_into(term, context, true, output, scratch);
+                self.paragraph_into(term, context, true, output, buffer);
                 after_empty = false;
             } else {
                 output.push_str(if part.blank_before { "\n\n" } else { "\n" });
@@ -544,7 +519,7 @@ impl Renderer {
                     ..context.nested(2)
                 };
                 content.clear();
-                self.blocks_into(children, context, &mut content, scratch);
+                self.blocks_into(children, context, &mut content, buffer);
                 push_prefixed(output, &content, ": ", "  ");
                 after_empty = children.is_empty();
             }
@@ -558,7 +533,7 @@ impl Renderer {
         rows: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut String,
-        scratch: &mut RenderScratch<'a>,
+        buffer: &mut String,
     ) {
         // This also counts the rows, but not the cells without a column.
         let estimated_cells = rows.len();
@@ -573,22 +548,21 @@ impl Renderer {
                     unreachable!("the children of a row are cells");
                 };
                 let content = context.tree.content(content);
-                self.fill_fragments(content, context.tree, true, false, &mut scratch.fragments);
                 let start = buf.text.len();
-                if !layout::single_line_into(&mut buf.text, &scratch.fragments) {
-                    layout::lines_into(
-                        &mut buf.text,
-                        &scratch.fragments,
-                        Wrap::Never,
-                        self.syntax,
-                        false,
-                        &mut scratch.layout,
-                    );
-                    if buf.text[start..].contains('\n') {
-                        let replaced = buf.text[start..].replace('\n', " ");
-                        buf.text.truncate(start);
-                        buf.text.push_str(&replaced);
-                    }
+                let tree = context.tree;
+                self.content_into(
+                    content,
+                    tree,
+                    Wrap::Never,
+                    false,
+                    true,
+                    &mut buf.text,
+                    buffer,
+                );
+                if buf.text[start..].contains('\n') {
+                    let replaced = buf.text[start..].replace('\n', " ");
+                    buf.text.truncate(start);
+                    buf.text.push_str(&replaced);
                 }
                 let end = buf.text.len();
                 let width = layout::display_width(&buf.text[start..end]);

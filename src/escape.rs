@@ -7,6 +7,9 @@ use pulldown_cmark::Parser;
 
 use crate::Syntax;
 
+/// The characters that can be a delimiter in one of the syntaxes.
+pub(crate) const DELIMITERS: [char; 5] = ['*', '_', '~', '^', '$'];
+
 /// The parser permits 32 levels of parentheses in a destination.
 const MAX_PARENTHESES: usize = 30;
 
@@ -174,13 +177,6 @@ fn starts_html_block(line: &str) -> bool {
 /// Adds a backslash to text that [`starts_block`] or [`interrupts_paragraph`].
 pub(crate) fn escape_line_start(line: &str) -> String {
     let mut output = String::with_capacity(line.len() + 2);
-    push_escaped_line_start(&mut output, line);
-    output
-}
-
-/// Appends `line` with a backslash to prevent [`starts_block`] or
-/// [`interrupts_paragraph`].
-pub(crate) fn push_escaped_line_start(output: &mut String, line: &str) {
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
     let (number, rest) = line.split_at(digits);
     let marker = rest.chars().next().unwrap_or_default();
@@ -188,16 +184,16 @@ pub(crate) fn push_escaped_line_start(output: &mut String, line: &str) {
         output.push_str(number);
         output.push('\\');
         output.push_str(rest);
-        return;
+        return output;
     }
     // The other characters of the run could be a delimiter.
     let tail = rest.trim_start_matches(marker);
-    let run_len = rest.len() - tail.len();
-    for _ in 0..run_len {
+    for _ in 0..rest.len() - tail.len() {
         output.push('\\');
         output.push(marker);
     }
     output.push_str(tail);
+    output
 }
 
 /// A set of the inline delimiter characters `*`, `_`, `~`, `^`, and `` ` ``.
@@ -361,14 +357,13 @@ pub(crate) fn escape_delimiters<'a>(
     Cow::Owned(output)
 }
 
-/// Returns a code span that contains `text`. If `fence_len` is `None`, the
-/// fence is as short as possible.
-pub(crate) fn code_span(text: &str, fence_len: Option<usize>) -> String {
+/// Appends a code span that contains `text`. If `fence_len` is `None`, the fence
+/// is as short as possible.
+pub(crate) fn push_code_span(output: &mut String, text: &str, fence_len: Option<usize>) {
     let fence_len = fence_len.unwrap_or_else(|| shortest_backtick_fence(text));
     let is_padded =
         text.starts_with(' ') && text.ends_with(' ') && !text.bytes().all(|b| b == b' ');
     let pad = is_padded || text.starts_with('`') || text.ends_with('`');
-    let mut output = String::with_capacity(text.len() + fence_len * 2 + if pad { 2 } else { 0 });
     for _ in 0..fence_len {
         output.push('`');
     }
@@ -382,7 +377,6 @@ pub(crate) fn code_span(text: &str, fence_len: Option<usize>) -> String {
     for _ in 0..fence_len {
         output.push('`');
     }
-    output
 }
 
 fn shortest_backtick_fence(text: &str) -> usize {
