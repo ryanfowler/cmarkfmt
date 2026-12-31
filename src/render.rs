@@ -80,8 +80,14 @@ pub(crate) struct DocumentWriter<'a> {
     has_front_matter: bool,
     output: Output,
     previous: Option<Previous>,
-    /// Memory for temporary text. No function keeps text in it.
+    /// Reusable scratch buffers. No function keeps data in them across calls.
+    scratch: Scratch,
+}
+
+#[derive(Default)]
+struct Scratch {
     buffer: String,
+    table: table::TableBuf,
 }
 
 impl<'a> DocumentWriter<'a> {
@@ -91,7 +97,7 @@ impl<'a> DocumentWriter<'a> {
             has_front_matter,
             output: Output::with_capacity(input_len.saturating_add(input_len / 8)),
             previous: None,
-            buffer: String::new(),
+            scratch: Scratch::default(),
         }
     }
 
@@ -110,7 +116,7 @@ impl<'a> DocumentWriter<'a> {
             &tree.blocks,
             context,
             &mut self.output,
-            &mut self.buffer,
+            &mut self.scratch,
         );
     }
 
@@ -130,9 +136,9 @@ impl Renderer {
         blocks: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut Output,
-        buffer: &mut String,
+        scratch: &mut Scratch,
     ) {
-        self.blocks_after(&mut None, blocks, context, output, buffer);
+        self.blocks_after(&mut None, blocks, context, output, scratch);
     }
 
     /// Renders the blocks after `previous`, and replaces it with the last block.
@@ -142,10 +148,10 @@ impl Renderer {
         blocks: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut Output,
-        buffer: &mut String,
+        scratch: &mut Scratch,
     ) {
         for (block, children) in siblings(blocks) {
-            *previous = Some(self.block_into(*previous, block, children, context, output, buffer));
+            *previous = Some(self.block_into(*previous, block, children, context, output, scratch));
         }
     }
 
@@ -156,7 +162,7 @@ impl Renderer {
         children: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut Output,
-        buffer: &mut String,
+        scratch: &mut Scratch,
     ) -> Previous {
         let blank_line = previous.is_some_and(|previous| {
             let blank_line = match (previous, &block.kind) {
@@ -170,7 +176,13 @@ impl Renderer {
         match &block.kind {
             BlockKind::Paragraph { content, .. } => {
                 let at_line_start = previous.is_some() || !context.after_checkbox;
-                self.paragraph_into(*content, context, at_line_start, output, buffer);
+                self.paragraph_into(
+                    *content,
+                    context,
+                    at_line_start,
+                    output,
+                    &mut scratch.buffer,
+                );
                 return Previous::Paragraph;
             }
             BlockKind::Heading {
@@ -188,7 +200,7 @@ impl Renderer {
                     attributes,
                     context.tree,
                     output,
-                    buffer,
+                    &mut scratch.buffer,
                 );
             }
             BlockKind::Quote { alert } => {
@@ -207,7 +219,7 @@ impl Renderer {
                             Some(_) => output.new_line(),
                         }
                     }
-                    self.blocks_into(children, context.nested(2), output, buffer);
+                    self.blocks_into(children, context.nested(2), output, scratch);
                     if alert.is_none() && is_alert_label(&output.text[start..]) {
                         // This is the escape for a bracket.
                         output.text.insert(start, '\\');
@@ -242,7 +254,7 @@ impl Renderer {
                 };
                 let marker = self.list_marker(numbering.is_some(), avoid);
                 self.list_into(
-                    children, *numbering, *loose, marker, context, output, buffer,
+                    children, *numbering, *loose, marker, context, output, scratch,
                 );
                 return Previous::List { marker };
             }
@@ -251,16 +263,16 @@ impl Renderer {
                 output.text.push_str(label);
                 output.text.push_str("]: ");
                 output.nested("    ", |output| {
-                    self.blocks_into(children, context.nested(4), output, buffer);
+                    self.blocks_into(children, context.nested(4), output, scratch);
                 });
                 return Previous::Footnote;
             }
             BlockKind::DefinitionList => {
-                self.definition_list_into(children, context, output, buffer);
+                self.definition_list_into(children, context, output, scratch);
                 return Previous::DefinitionList;
             }
             BlockKind::Table { alignments } => {
-                self.table_into(alignments, children, context, output, buffer);
+                self.table_into(alignments, children, context, output, scratch);
             }
             BlockKind::Rule => {
                 // `---` can also be front matter, a heading underline, or a
@@ -421,7 +433,7 @@ impl Renderer {
         marker: char,
         context: Context<'a>,
         output: &mut Output,
-        buffer: &mut String,
+        scratch: &mut Scratch,
     ) {
         for (index, (item, children)) in siblings(items).enumerate() {
             let BlockKind::Item { checked } = item.kind else {
@@ -461,7 +473,7 @@ impl Renderer {
                     }
                 }
                 let start = output.text.len();
-                self.blocks_into(children, context, output, buffer);
+                self.blocks_into(children, context, output, scratch);
                 // For example, `* **` is a thematic break and not an item.
                 if starts_with_text && checked.is_none() && numbering.is_none() {
                     let is_break = output.text[start..].starts_with(['-', '*', ' '])
@@ -484,7 +496,7 @@ impl Renderer {
         parts: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut Output,
-        buffer: &mut String,
+        scratch: &mut Scratch,
     ) {
         let mut is_first = true;
         let mut after_empty = false;
@@ -494,7 +506,7 @@ impl Renderer {
                     // A blank line after an empty definition ends the list.
                     separate(output, !after_empty);
                 }
-                self.paragraph_into(term, context, true, output, buffer);
+                self.paragraph_into(term, context, true, output, &mut scratch.buffer);
                 after_empty = false;
             } else {
                 separate(output, part.blank_before);
@@ -507,7 +519,7 @@ impl Renderer {
                 };
                 output.text.push_str(": ");
                 output.nested("  ", |output| {
-                    self.blocks_into(children, context, output, buffer);
+                    self.blocks_into(children, context, output, scratch);
                 });
                 after_empty = children.is_empty();
             }
@@ -521,15 +533,11 @@ impl Renderer {
         rows: &'a [Block<'a>],
         context: Context<'a>,
         output: &mut Output,
-        buffer: &mut String,
+        scratch: &mut Scratch,
     ) {
-        // This also counts the rows, but not the cells without a column.
-        let estimated_cells = rows.len();
-        let mut buf = table::TableBuf {
-            content: Output::with_capacity(estimated_cells.saturating_mul(8)),
-            cells: Vec::with_capacity(estimated_cells),
-            row_offsets: vec![0],
-        };
+        let buf = &mut scratch.table;
+        let buffer = &mut scratch.buffer;
+        buf.clear();
         for (row, cells) in siblings(rows) {
             for (cell, _) in siblings(cells) {
                 let BlockKind::Cell(content) = cell.kind else {
@@ -547,13 +555,22 @@ impl Renderer {
                     &mut buf.content,
                     buffer,
                 );
-                if buf.content.text[start..].contains('\n') {
-                    let replaced = buf.content.text[start..].replace('\n', " ");
-                    buf.content.text.truncate(start);
-                    buf.content.text.push_str(&replaced);
-                }
+                let cell_text = &buf.content.text[start..];
+                let width = if cell_text
+                    .as_bytes()
+                    .iter()
+                    .fold(true, |ok, &b| ok & (0x20..=0x7e).contains(&b))
+                {
+                    cell_text.len()
+                } else {
+                    if cell_text.contains('\n') {
+                        let replaced = cell_text.replace('\n', " ");
+                        buf.content.text.truncate(start);
+                        buf.content.text.push_str(&replaced);
+                    }
+                    layout::display_width(&buf.content.text[start..])
+                };
                 let end = buf.content.text.len();
-                let width = layout::display_width(&buf.content.text[start..end]);
                 buf.cells.push((start..end, width));
             }
             let BlockKind::Row { extra } = &row.kind else {
@@ -568,7 +585,7 @@ impl Renderer {
             }
             buf.row_offsets.push(buf.cells.len());
         }
-        table::render_into(output, alignments, &buf);
+        table::render_into(output, alignments, buf);
     }
 }
 

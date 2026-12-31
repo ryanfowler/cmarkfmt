@@ -16,7 +16,12 @@ const MIN_WIDTH: usize = 3;
 const MAX_PADDING: usize = 64 * 1024;
 const MAX_PADDING_RATIO: usize = 8;
 
+/// Reusable chunks for padding spaces and separator dashes.
+const SPACES: &str = "                                                                ";
+const DASHES: &str = "----------------------------------------------------------------";
+
 /// Flat storage for rendered table cells and their precomputed display widths.
+#[derive(Default)]
 pub(crate) struct TableBuf {
     /// Concatenated Markdown for all cells.
     pub(crate) content: Output,
@@ -25,11 +30,22 @@ pub(crate) struct TableBuf {
     pub(crate) cells: Vec<(Range<usize>, usize)>,
     /// Start index in `cells` for each row, with a trailing sentinel `cells.len()`.
     pub(crate) row_offsets: Vec<usize>,
+    /// Reusable column-width buffer.
+    widths: Vec<usize>,
+}
+
+impl TableBuf {
+    pub(crate) fn clear(&mut self) {
+        self.content.text.clear();
+        self.cells.clear();
+        self.row_offsets.clear();
+        self.row_offsets.push(0);
+    }
 }
 
 /// Renders a table into `output`. The first row in `table` is the header.
-pub(crate) fn render_into(output: &mut Output, alignments: &[Alignment], table: &TableBuf) {
-    let widths = column_widths(alignments.len(), table);
+pub(crate) fn render_into(output: &mut Output, alignments: &[Alignment], table: &mut TableBuf) {
+    compute_column_widths(alignments.len(), table);
     let num_rows = table.row_offsets.len().saturating_sub(1);
     for row_idx in 0..num_rows {
         if row_idx > 0 {
@@ -39,19 +55,17 @@ pub(crate) fn render_into(output: &mut Output, alignments: &[Alignment], table: 
         let start = table.row_offsets[row_idx];
         let end = table.row_offsets[row_idx + 1];
         for (column, (range, cell_width)) in table.cells[start..end].iter().enumerate() {
-            let width = widths.get(column).copied().unwrap_or(0);
+            let width = table.widths.get(column).copied().unwrap_or(0);
             let padding = width.saturating_sub(*cell_width);
             output.text.push(' ');
             output.text.push_str(&table.content.text[range.clone()]);
-            for _ in 0..padding {
-                output.text.push(' ');
-            }
+            push_repeat(&mut output.text, SPACES, padding);
             output.text.push_str(" |");
         }
         if row_idx == 0 {
             output.new_line();
             output.text.push('|');
-            for (alignment, &width) in alignments.iter().zip(&widths) {
+            for (alignment, &width) in alignments.iter().zip(&table.widths) {
                 let (left, right) = match alignment {
                     Alignment::None => ('-', '-'),
                     Alignment::Left => (':', '-'),
@@ -60,9 +74,7 @@ pub(crate) fn render_into(output: &mut Output, alignments: &[Alignment], table: 
                 };
                 output.text.push(' ');
                 output.text.push(left);
-                for _ in 0..(width - 2) {
-                    output.text.push('-');
-                }
+                push_repeat(&mut output.text, DASHES, width - 2);
                 output.text.push(right);
                 output.text.push_str(" |");
             }
@@ -70,8 +82,20 @@ pub(crate) fn render_into(output: &mut Output, alignments: &[Alignment], table: 
     }
 }
 
-fn column_widths(columns: usize, table: &TableBuf) -> Vec<usize> {
-    let mut widths = vec![MIN_WIDTH; columns];
+#[inline]
+fn push_repeat(output: &mut String, chunk: &str, mut count: usize) {
+    while count >= chunk.len() {
+        output.push_str(chunk);
+        count -= chunk.len();
+    }
+    if count > 0 {
+        output.push_str(&chunk[..count]);
+    }
+}
+
+fn compute_column_widths(columns: usize, table: &mut TableBuf) {
+    table.widths.clear();
+    table.widths.resize(columns, MIN_WIDTH);
     let mut content = 0;
     let num_rows = table.row_offsets.len().saturating_sub(1);
     for row_idx in 0..num_rows {
@@ -79,14 +103,13 @@ fn column_widths(columns: usize, table: &TableBuf) -> Vec<usize> {
         let end = table.row_offsets[row_idx + 1];
         for (column, (range, cell_width)) in table.cells[start..end].iter().enumerate() {
             content += (range.end - range.start) + MIN_WIDTH;
-            if let Some(width) = widths.get_mut(column) {
+            if let Some(width) = table.widths.get_mut(column) {
                 *width = (*cell_width).max(*width);
             }
         }
     }
-    let aligned = widths.iter().sum::<usize>().saturating_mul(num_rows);
+    let aligned = table.widths.iter().sum::<usize>().saturating_mul(num_rows);
     if aligned > MAX_PADDING && aligned / MAX_PADDING_RATIO > content {
-        widths.fill(MIN_WIDTH);
+        table.widths.fill(MIN_WIDTH);
     }
-    widths
 }
