@@ -136,6 +136,9 @@ impl<'o> LineWriter<'o> {
     /// space. The caller must ensure there is no word already in progress.
     pub(crate) fn push_word_and_space(&mut self, word: &str, escapable: bool) {
         debug_assert!(self.last != Last::Text);
+        debug_assert!(!word.is_empty());
+        debug_assert!(!word.contains('\n'));
+        debug_assert!(!self.is_buffered && !self.word_has_newline);
         self.word_escapable = escapable;
         if self.needs_words() {
             let word_width = display_width(word);
@@ -290,18 +293,14 @@ impl<'o> LineWriter<'o> {
                 self.start_word(self.is_too_wide(&word, first_width));
             }
             self.push_lines(&word);
-        } else if self.needs_words() {
+        } else {
+            debug_assert!(self.needs_words());
             let word_width = display_width(&word);
             if !self.is_word_started {
                 self.start_word(self.is_too_wide(&word, word_width));
             }
             self.output.text.push_str(&word);
             self.width += word_width;
-        } else {
-            if !self.is_word_started {
-                self.start_word(false);
-            }
-            self.output.text.push_str(&word);
         }
         *self.word = word;
         self.word.clear();
