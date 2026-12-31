@@ -200,7 +200,7 @@ pub(crate) fn push_escaped_line_start(output: &mut String, line: &str) {
     output.push_str(tail);
 }
 
-/// Bitmask of active inline delimiter characters (`*`, `_`, `~`, `^`, `` ` ``).
+/// A set of the inline delimiter characters `*`, `_`, `~`, `^`, and `` ` ``.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DelimiterSet(u8);
 
@@ -210,48 +210,97 @@ impl DelimiterSet {
     const TILDE: u8 = 1 << 2;
     const CARET: u8 = 1 << 3;
     const BACKTICK: u8 = 1 << 4;
+    const ALL: u8 = (1 << 5) - 1;
 
-    #[inline]
-    pub(crate) fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    #[inline]
     pub(crate) fn insert_emphasis(&mut self) {
         self.0 |= Self::STAR | Self::UNDERSCORE;
     }
 
-    #[inline]
     pub(crate) fn insert_tilde(&mut self) {
         self.0 |= Self::TILDE;
     }
 
-    #[inline]
     pub(crate) fn insert_caret(&mut self) {
         self.0 |= Self::CARET;
     }
 
-    #[inline]
     pub(crate) fn insert_backtick(&mut self) {
         self.0 |= Self::BACKTICK;
     }
 
+    /// Returns true if the sets have a common character.
+    pub(crate) fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
     #[inline]
     pub(crate) fn contains_byte(self, byte: u8) -> bool {
-        let bit = match byte {
-            b'*' => Self::STAR,
-            b'_' => Self::UNDERSCORE,
-            b'~' => Self::TILDE,
-            b'^' => Self::CARET,
-            b'`' => Self::BACKTICK,
-            _ => return false,
-        };
-        self.0 & bit != 0
+        self.0 & TEXT_CLASSES[byte as usize] & Self::ALL != 0
     }
 
     #[inline]
     pub(crate) fn contains(self, c: char) -> bool {
         c.is_ascii() && self.contains_byte(c as u8)
+    }
+}
+
+/// Finds the properties of text that make more work necessary. One pass finds
+/// all of them, because most text has none.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TextSurvey {
+    /// The classes of the characters.
+    classes: u8,
+    /// The classes that two adjacent characters have.
+    pairs: u8,
+}
+
+/// Classes that are not delimiters.
+const SPACE: u8 = 1 << 5;
+const LINE_SPACE: u8 = 1 << 6;
+/// The repeated characters in `://` and `www.`.
+const URL: u8 = 1 << 7;
+
+/// The classes of each byte. The low bits are a [`DelimiterSet`].
+const TEXT_CLASSES: [u8; 256] = {
+    let mut classes = [0; 256];
+    classes[b'*' as usize] = DelimiterSet::STAR;
+    classes[b'_' as usize] = DelimiterSet::UNDERSCORE;
+    classes[b'~' as usize] = DelimiterSet::TILDE;
+    classes[b'^' as usize] = DelimiterSet::CARET;
+    classes[b'`' as usize] = DelimiterSet::BACKTICK;
+    classes[b' ' as usize] = SPACE;
+    classes[b'\t' as usize] = LINE_SPACE;
+    classes[b'\n' as usize] = LINE_SPACE;
+    classes[b'/' as usize] = URL;
+    classes[b'w' as usize] = URL;
+    classes
+};
+
+impl TextSurvey {
+    /// Adds the properties of `text`.
+    pub(crate) fn add(&mut self, text: &str) {
+        let mut previous = 0;
+        for &byte in text.as_bytes() {
+            let class = TEXT_CLASSES[byte as usize];
+            self.classes |= class;
+            self.pairs |= class & previous;
+            previous = class;
+        }
+    }
+
+    /// Returns the delimiter characters in the text.
+    pub(crate) fn delimiters(self) -> DelimiterSet {
+        DelimiterSet(self.classes & DelimiterSet::ALL)
+    }
+
+    /// Returns true if there can be a plain URL in the text.
+    pub(crate) fn can_have_url(self) -> bool {
+        self.pairs & URL != 0
+    }
+
+    /// Returns true if all whitespace inside the text is single spaces.
+    pub(crate) fn has_single_spaces(self) -> bool {
+        self.classes & LINE_SPACE == 0 && self.pairs & SPACE == 0
     }
 }
 
@@ -265,7 +314,7 @@ pub(crate) fn escape_delimiters<'a>(
     before: char,
     after: char,
 ) -> Cow<'a, str> {
-    if delimiters.is_empty() || !text.bytes().any(|b| delimiters.contains_byte(b)) {
+    if !text.bytes().any(|b| delimiters.contains_byte(b)) {
         return Cow::Borrowed(text);
     }
     let mut output = String::with_capacity(text.len() + 8);

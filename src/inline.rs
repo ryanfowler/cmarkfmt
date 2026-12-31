@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use pulldown_cmark::LinkType;
 
 use crate::Emphasis;
-use crate::escape::{DelimiterSet, code_span, escape_delimiters, push_link_target};
+use crate::escape::{DelimiterSet, TextSurvey, code_span, escape_delimiters, push_link_target};
 use crate::layout::Fragment;
 use crate::tree::{Inline, Link, SpanKind};
 
@@ -32,18 +32,22 @@ pub(crate) fn fragments_into<'a>(
     fragments: &mut Vec<Fragment<'a>>,
 ) {
     fragments.clear();
+    let mut delimiters = DelimiterSet::default();
+    let mut survey = TextSurvey::default();
+    survey_content(content, &mut delimiters, &mut survey);
     // Many Markdown tools make a link from a plain URL. A new delimiter or a
     // new escape can damage the URL.
-    if !style.keep_markers && has_fragile_url(content) {
+    if survey.can_have_url() && !style.keep_markers && has_fragile_url(content) {
         style.keep_markers = true;
     }
-    let mut delimiters = DelimiterSet::default();
-    if !style.keep_markers {
-        collect_delimiters(content, &mut delimiters);
+    if style.keep_markers {
+        delimiters = DelimiterSet::default();
     }
     let mut writer = Writer {
         style,
         delimiters,
+        needs_escapes: delimiters.intersects(survey.delimiters()),
+        has_single_spaces: survey.has_single_spaces(),
         fragments,
     };
     writer.inlines(content, None);
@@ -101,20 +105,22 @@ fn has_fragile_url(content: &[Inline<'_>]) -> bool {
         })
 }
 
-/// Finds the delimiters that are active in the content. Literal characters
-/// need an escape only if they can match one of these.
-fn collect_delimiters(content: &[Inline<'_>], delimiters: &mut DelimiterSet) {
+/// Finds the delimiters that are active in the content, and the properties of its
+/// text. Literal characters need an escape only if they can match one of these
+/// delimiters.
+fn survey_content(content: &[Inline<'_>], delimiters: &mut DelimiterSet, survey: &mut TextSurvey) {
     for inline in content {
         match inline {
+            Inline::Text { source, .. } => survey.add(source),
             Inline::Span { kind, content, .. } => {
                 match kind {
                     SpanKind::Emphasis | SpanKind::Strong => delimiters.insert_emphasis(),
                     SpanKind::Strikethrough | SpanKind::Subscript => delimiters.insert_tilde(),
                     SpanKind::Superscript => delimiters.insert_caret(),
                 }
-                collect_delimiters(content, delimiters);
+                survey_content(content, delimiters, survey);
             }
-            Inline::Link(link) => collect_delimiters(&link.content, delimiters),
+            Inline::Link(link) => survey_content(&link.content, delimiters, survey),
             Inline::Code { .. } => delimiters.insert_backtick(),
             _ => {}
         }
@@ -124,6 +130,10 @@ fn collect_delimiters(content: &[Inline<'_>], delimiters: &mut DelimiterSet) {
 struct Writer<'a, 'b> {
     style: Style,
     delimiters: DelimiterSet,
+    /// True if there is a character in the text that is also in `delimiters`.
+    needs_escapes: bool,
+    /// True if all whitespace inside the text is single spaces.
+    has_single_spaces: bool,
     fragments: &'b mut Vec<Fragment<'a>>,
 }
 
@@ -197,6 +207,21 @@ impl<'a> Writer<'a, '_> {
     }
 
     fn text(&mut self, source: &'a str, next: Option<char>) {
+        if !self.needs_escapes && self.has_single_spaces && !self.style.split_words {
+            // Only the spaces at the ends can be next to a line break.
+            let without_start = source.strip_prefix(' ').unwrap_or(source);
+            if without_start.len() < source.len() {
+                self.fragments.push(Fragment::Space);
+            }
+            let text = without_start.strip_suffix(' ').unwrap_or(without_start);
+            if !text.is_empty() {
+                self.solid(Cow::Borrowed(text), true);
+            }
+            if text.len() < without_start.len() {
+                self.fragments.push(Fragment::Space);
+            }
+            return;
+        }
         // The start and the end of a paragraph are the same as whitespace.
         let before = self.last_char().unwrap_or(' ');
         let after = next.unwrap_or(' ');
