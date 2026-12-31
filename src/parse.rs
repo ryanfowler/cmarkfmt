@@ -661,8 +661,12 @@ impl<'a> Builder<'a> {
                 id,
             } => {
                 let mut source = Cow::Borrowed(source);
-                // The output does not contain the source of an inline link.
-                if link_type != LinkType::Inline {
+                let has_target = matches!(
+                    link_type,
+                    LinkType::Inline | LinkType::Reference | LinkType::ReferenceUnknown
+                );
+                // The output of a link with a target does not contain its source.
+                if !has_target {
                     source = self.multiline(&source, source.clone(), "");
                 }
                 let mut dest = cow_str(dest_url);

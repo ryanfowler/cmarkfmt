@@ -457,7 +457,7 @@ fn push_destination(output: &mut String, dest: &str) {
     }
 }
 
-/// The bytes that have no special meaning in a destination.
+/// The bytes that need no escape and no angle brackets in a destination.
 const SIMPLE_IN_DESTINATION: [bool; 256] = {
     let mut simple = [false; 256];
     let mut byte = b'!';
