@@ -276,7 +276,7 @@ pub(crate) struct TextSurvey {
     classes: u8,
     /// The classes that two adjacent characters have.
     pairs: u8,
-    /// True if any text outside a link contains `//` or `ww`.
+    /// True if any text outside a link has two adjacent URL bytes (`/` or `w`).
     can_have_url: bool,
 }
 

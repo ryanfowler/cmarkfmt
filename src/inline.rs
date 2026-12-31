@@ -155,8 +155,8 @@ struct Writer<'a, 'o> {
     delimiters: DelimiterSet,
     /// True if there is a character in the text that is also in `delimiters`.
     needs_escapes: bool,
-    /// `Some(true)` if the surveyed text has no tabs, newlines, or adjacent
-    /// spaces; `None` if no survey was run and each text node checks itself.
+    /// Whether the surveyed text has no tabs, newlines, or adjacent spaces, or
+    /// `None` if no survey was run and each text node checks itself.
     has_single_spaces: Option<bool>,
     lines: LineWriter<'o>,
 }
