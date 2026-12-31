@@ -213,11 +213,35 @@ impl<'a> Writer<'a, '_> {
         let before = self.lines.last_char().unwrap_or(' ');
         let after = next.unwrap_or(' ');
         let text = escape_delimiters(source, self.delimiters, before, after);
-        for (index, word) in text.split([' ', '\t', '\n']).enumerate() {
-            if index > 0 {
+        let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n');
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if is_ws(bytes[i]) {
                 self.lines.space();
+                i += 1;
+                while i < bytes.len() && is_ws(bytes[i]) {
+                    i += 1;
+                }
+                continue;
             }
-            if !word.is_empty() {
+            let start = i;
+            while i < bytes.len() && !is_ws(bytes[i]) {
+                i += 1;
+            }
+            let word = &text[start..i];
+            if i < bytes.len() {
+                if !self.lines.in_word() {
+                    self.lines.push_word_and_space(word, true);
+                } else {
+                    self.lines.text(true).push_str(word);
+                    self.lines.space();
+                }
+                i += 1;
+                while i < bytes.len() && is_ws(bytes[i]) {
+                    i += 1;
+                }
+            } else {
                 self.lines.text(true).push_str(word);
             }
         }
