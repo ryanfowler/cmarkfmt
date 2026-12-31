@@ -16,7 +16,7 @@ pub(crate) enum Token<'a> {
         tight: bool,
     },
     Heading {
-        level: usize,
+        level: u8,
         attributes: Option<&'a str>,
     },
     Quote(Option<&'static str>),
@@ -41,11 +41,7 @@ pub(crate) enum Token<'a> {
     },
     Cell,
     Rule,
-    LinkDefinition {
-        label: &'a str,
-        dest: &'a str,
-        title: &'a str,
-    },
+    LinkDefinition(&'a LinkDefinition),
     Ignored(&'a str),
     Text(Cow<'a, str>),
     Code(&'a str),
@@ -71,104 +67,78 @@ pub(crate) enum Token<'a> {
 
 /// Returns the meaning of a document. If `wrap` permits new line breaks in
 /// paragraphs, a soft line break is the same as a space.
-pub(crate) fn tokens<'a>(blocks: &'a [Block<'a>], wrap: Wrap) -> Vec<Token<'a>> {
+pub(crate) fn tokens<'a>(tree: &'a Tree<'a>, wrap: Wrap) -> Vec<Token<'a>> {
     let mut writer = Writer {
-        tokens: Vec::with_capacity(blocks.len() * 4),
+        tree,
+        tokens: Vec::with_capacity((tree.blocks.len() + tree.inlines.len()) * 2),
         ignore_breaks: wrap != Wrap::Preserve,
     };
-    writer.blocks(blocks);
+    writer.blocks(&tree.blocks);
     writer.tokens
 }
 
 struct Writer<'a> {
+    tree: &'a Tree<'a>,
     tokens: Vec<Token<'a>>,
     ignore_breaks: bool,
 }
 
 impl<'a> Writer<'a> {
     fn blocks(&mut self, blocks: &'a [Block<'a>]) {
-        for block in blocks {
-            self.block(&block.kind);
+        for (block, children) in siblings(blocks) {
+            self.block(&block.kind, children);
         }
     }
 
-    fn block(&mut self, block: &'a BlockKind<'a>) {
+    fn block(&mut self, block: &'a BlockKind<'a>, children: &'a [Block<'a>]) {
         match block {
             BlockKind::Paragraph { content, tight } => {
-                self.leaf(
-                    Token::Paragraph { tight: *tight },
-                    content,
-                    self.ignore_breaks,
-                );
+                let token = Token::Paragraph { tight: *tight };
+                self.leaf(token, *content, self.ignore_breaks);
             }
-            BlockKind::Heading(heading) => {
+            BlockKind::Heading {
+                level,
+                content,
+                attributes,
+                ..
+            } => {
                 let token = Token::Heading {
-                    level: heading.level,
-                    attributes: heading.attributes.as_deref(),
+                    level: *level,
+                    attributes: attributes.as_deref(),
                 };
-                self.leaf(token, &heading.content, true);
+                self.leaf(token, *content, true);
             }
-            BlockKind::Quote { alert, blocks } => self.container(Token::Quote(*alert), blocks),
+            BlockKind::Quote { alert } => self.container(Token::Quote(*alert), children),
             BlockKind::Code { info, text } => {
                 // Code without a closing fence can lack the last newline.
                 let text = if !text.is_empty() && !text.ends_with('\n') {
-                    let mut owned = String::with_capacity(text.len() + 1);
-                    owned.push_str(text);
-                    owned.push('\n');
-                    Cow::Owned(owned)
+                    Cow::Owned(format!("{text}\n"))
                 } else {
                     Cow::Borrowed(text.as_ref())
                 };
-                let info = info.as_deref().unwrap_or_default();
+                let info = info.unwrap_or_default();
                 self.tokens.push(Token::CodeBlock { info, text });
             }
-            BlockKind::Html(html) => self.tokens.push(Token::HtmlBlock(html.as_ref())),
-            BlockKind::List(list) => {
-                let start = list.numbering.as_ref().map(|numbering| numbering.start);
-                self.tokens.push(Token::List { start });
-                for item in &list.items {
-                    let checked = item.checked;
-                    self.container(Token::Item { checked }, &item.blocks);
-                }
-                self.tokens.push(Token::End);
+            BlockKind::Html(html) => self.tokens.push(Token::HtmlBlock(html)),
+            BlockKind::List { numbering, .. } => {
+                let start = numbering.map(|numbering| numbering.start);
+                self.container(Token::List { start }, children);
             }
-            BlockKind::Footnote { label, blocks } => {
-                self.container(Token::Footnote(label.as_ref()), blocks);
+            BlockKind::Item { checked } => {
+                self.container(Token::Item { checked: *checked }, children);
             }
-            BlockKind::DefinitionList(parts) => {
-                self.tokens.push(Token::DefinitionList);
-                for part in parts {
-                    match part {
-                        DefinitionPart::Term(content) => {
-                            self.leaf(Token::Term, content, self.ignore_breaks);
-                        }
-                        DefinitionPart::Definition { blocks, .. } => {
-                            self.container(Token::Definition, blocks);
-                        }
-                    }
-                }
-                self.tokens.push(Token::End);
-            }
-            BlockKind::Table(table) => {
-                self.tokens.push(Token::Table(&table.alignments));
-                for row in &table.rows {
-                    self.tokens.push(Token::Row { extra: &row.extra });
-                    for cell in &row.cells {
-                        self.leaf(Token::Cell, cell, true);
-                    }
-                    self.tokens.push(Token::End);
-                }
-                self.tokens.push(Token::End);
-            }
+            BlockKind::Footnote { label } => self.container(Token::Footnote(label), children),
+            BlockKind::DefinitionList => self.container(Token::DefinitionList, children),
+            BlockKind::Term(content) => self.leaf(Token::Term, *content, self.ignore_breaks),
+            BlockKind::Definition => self.container(Token::Definition, children),
+            BlockKind::Table { alignments } => self.container(Token::Table(alignments), children),
+            BlockKind::Row { extra } => self.container(Token::Row { extra }, children),
+            BlockKind::Cell(content) => self.leaf(Token::Cell, *content, true),
             BlockKind::Rule => self.tokens.push(Token::Rule),
-            BlockKind::LinkDefinition { label, dest, title } => {
-                self.tokens.push(Token::LinkDefinition {
-                    label: label.as_ref(),
-                    dest: dest.as_ref(),
-                    title: title.as_ref(),
-                });
+            BlockKind::LinkDefinition(definition) => {
+                self.tokens.push(Token::LinkDefinition(definition));
             }
-            BlockKind::Ignored(text) => self.tokens.push(Token::Ignored(text.as_ref())),
+            BlockKind::Ignored(text) => self.tokens.push(Token::Ignored(text)),
         }
     }
 
@@ -178,30 +148,31 @@ impl<'a> Writer<'a> {
         self.tokens.push(Token::End);
     }
 
-    fn leaf(&mut self, token: Token<'a>, content: &'a [Inline<'a>], ignore_breaks: bool) {
+    fn leaf(&mut self, token: Token<'a>, content: Content, ignore_breaks: bool) {
         self.tokens.push(token);
-        self.inlines(content, ignore_breaks);
+        self.inlines(self.tree.content(content), ignore_breaks);
         self.trim_space();
         self.tokens.push(Token::End);
     }
 
     fn inlines(&mut self, content: &'a [Inline<'a>], ignore_breaks: bool) {
-        for inline in content {
+        for (inline, children) in siblings(content) {
             let token = match inline {
                 Inline::Text { value, .. } => {
-                    self.text(value.as_ref());
+                    self.text(&self.tree.values[*value as usize]);
                     continue;
                 }
                 Inline::SoftBreak if ignore_breaks => {
                     self.text(" ");
                     continue;
                 }
-                Inline::Span { kind, content, .. } => {
+                Inline::Span { kind, .. } => {
                     self.tokens.push(Token::Span(*kind));
-                    self.inlines(content, ignore_breaks);
+                    self.inlines(children, ignore_breaks);
                     Token::End
                 }
-                Inline::Link(link) => {
+                Inline::Link { index, .. } => {
+                    let link = &self.tree.links[*index as usize];
                     self.tokens.push(Token::Link {
                         image: link.image,
                         kind: link.kind,
@@ -209,7 +180,7 @@ impl<'a> Writer<'a> {
                         title: link.title.as_ref(),
                         label: link.label.as_ref(),
                     });
-                    self.inlines(&link.content, ignore_breaks);
+                    self.inlines(children, ignore_breaks);
                     Token::End
                 }
                 Inline::SoftBreak => {

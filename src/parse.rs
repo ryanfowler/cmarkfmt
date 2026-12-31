@@ -23,60 +23,32 @@ const PREFIX: [char; 3] = [' ', '\t', '>'];
 
 /// Parses text in which all line endings are `\n`.
 ///
-/// When `need_values` is false, `Inline::Text.value` is left empty (only
-/// verification reads it).
-pub(crate) fn parse<'a>(
-    text: &'a str,
-    syntax: Syntax,
-    need_values: bool,
-) -> Result<Vec<Block<'a>>, Error> {
-    let mut blocks = Vec::new();
-    for_each_block(text, syntax, need_values, |block| blocks.push(block))?;
-    Ok(blocks)
+/// When `need_values` is false, `Tree::values` is left empty (only verification
+/// reads it).
+pub(crate) fn parse(text: &str, syntax: Syntax, need_values: bool) -> Result<Tree<'_>, Error> {
+    let mut builder = Builder::new(text, syntax, need_values);
+    while builder.next_block() {}
+    builder.finish()?;
+    Ok(builder.tree)
 }
 
-/// Does the same as [`parse`], but gives each block to `consume` as soon as it is
-/// complete. Thus, the complete tree does not have to be in memory.
+/// Does the same as [`parse`], but gives the tree to `consume` in parts. Each
+/// part has some of the top-level blocks. Thus, the complete tree does not have
+/// to be in memory.
 ///
-/// If there is an error, `consume` can already have received some blocks.
-pub(crate) fn for_each_block<'a>(
+/// If there is an error, `consume` can already have received some parts.
+pub(crate) fn parse_in_parts<'a>(
     text: &'a str,
     syntax: Syntax,
-    need_values: bool,
-    mut consume: impl FnMut(Block<'a>),
+    mut consume: impl FnMut(&mut Tree<'a>),
 ) -> Result<(), Error> {
-    let parser = Parser::new_ext(text, options(syntax));
-    let definitions = parser
-        .reference_definitions()
-        .iter()
-        .map(|(label, definition)| {
-            let block = link_definition_owned(label, &definition.dest, definition.title.as_deref());
-            (definition.span.start, (definition.span.end, block))
-        })
-        .collect();
-    let mut builder = Builder {
-        text,
-        events: Events::new(parser),
-        definitions,
-        column: 0,
-        need_values,
-    };
-    let mut position = 0;
-    let mut blocks = Vec::new();
-    while builder.next_block(&mut position, &mut blocks) {
-        blocks.drain(..).for_each(&mut consume);
+    let mut builder = Builder::new(text, syntax, false);
+    while builder.next_block() {
+        consume(&mut builder.tree);
+        builder.tree.clear();
     }
-    if builder.events.is_too_deep {
-        return Err(Error::NestingTooDeep { limit: MAX_DEPTH });
-    }
-    builder.definitions_in(position..text.len(), &mut blocks);
-    // All definitions should be in the tree now. If the position of one is
-    // unexpected, keep it at the end of the document.
-    blocks.extend(builder.definitions.into_values().map(|(_, kind)| Block {
-        kind,
-        blank_before: true,
-    }));
-    blocks.into_iter().for_each(consume);
+    builder.finish()?;
+    consume(&mut builder.tree);
     Ok(())
 }
 
@@ -178,32 +150,88 @@ struct Builder<'a> {
     /// The events that are not in the tree yet. A method that converts the
     /// children of a node also takes the end of that node.
     events: Events<'a>,
+    tree: Tree<'a>,
     /// Link reference definitions that are not in the tree yet. The key is the
     /// start position. The value holds the end position.
     definitions: BTreeMap<usize, (usize, BlockKind<'a>)>,
+    /// The end of the previous child of the current block container.
+    position: usize,
     /// The column at which the current block starts.
     column: usize,
-    /// True if `Inline::Text.value` must be populated.
+    /// True if `Tree::values` must be populated.
     need_values: bool,
 }
 
 impl<'a> Builder<'a> {
+    fn new(text: &'a str, syntax: Syntax, need_values: bool) -> Self {
+        let parser = Parser::new_ext(text, options(syntax));
+        let definitions = parser
+            .reference_definitions()
+            .iter()
+            .map(|(label, definition)| {
+                let span = definition.span.clone();
+                (
+                    span.start,
+                    (
+                        span.end,
+                        link_definition(label, &definition.dest, definition.title.as_deref()),
+                    ),
+                )
+            })
+            .collect();
+        Builder {
+            text,
+            events: Events::new(parser),
+            tree: Tree::default(),
+            definitions,
+            position: 0,
+            column: 0,
+            need_values,
+        }
+    }
+
+    /// Adds the definitions after the last top-level block.
+    fn finish(&mut self) -> Result<(), Error> {
+        if self.events.is_too_deep {
+            return Err(Error::NestingTooDeep { limit: MAX_DEPTH });
+        }
+        self.definitions_in(self.position..self.text.len());
+        // All definitions should be in the tree now. If the position of one is
+        // unexpected, keep it at the end of the document.
+        for (_, kind) in std::mem::take(&mut self.definitions).into_values() {
+            self.push(kind, true);
+        }
+        Ok(())
+    }
+
+    /// Adds a block without children. Returns its index.
+    fn push(&mut self, kind: BlockKind<'a>, blank_before: bool) -> usize {
+        self.tree.blocks.push(Block {
+            kind,
+            blank_before,
+            descendants: 0,
+        });
+        self.tree.blocks.len() - 1
+    }
+
+    /// Makes all blocks after the block at `index` the descendants of that block.
+    fn close(&mut self, index: usize) {
+        self.tree.blocks[index].descendants = (self.tree.blocks.len() - index - 1) as u32;
+    }
+
     /// Converts the children of a block container. `range` is the byte range of
     /// the children in `self.text`.
-    fn blocks(&mut self, range: Range<usize>) -> Vec<Block<'a>> {
-        let mut blocks = Vec::new();
-        let mut position = range.start;
-        while self.next_block(&mut position, &mut blocks) {}
+    fn blocks(&mut self, range: Range<usize>) {
+        let outer_position = std::mem::replace(&mut self.position, range.start);
+        while self.next_block() {}
         self.events.next();
-        self.definitions_in(position..range.end, &mut blocks);
-        blocks
+        self.definitions_in(self.position..range.end);
+        self.position = outer_position;
     }
 
     /// Converts the next child of a block container and the definitions around
     /// it. Returns false if there are no more children.
-    ///
-    /// `position` is the end of the previous child.
-    fn next_block(&mut self, position: &mut usize, blocks: &mut Vec<Block<'a>>) -> bool {
+    fn next_block(&mut self) -> bool {
         let Some((event, range)) = self.events.peek(0) else {
             return false;
         };
@@ -214,45 +242,35 @@ impl<'a> Builder<'a> {
         let is_text = matches!(event, Event::Text(_));
         let start = range.start;
         let source_start = self.source_start(is_text, start);
-        self.definitions_in(*position..source_start, blocks);
+        self.definitions_in(self.position..source_start);
         self.column = self.column_of(start);
         let blank_before = self.is_after_blank_line(start);
         if has_inlines {
             // The text of a tight list item is not in a paragraph node.
             let (content, end) = self.inlines(start);
-            *position = (*position).max(self.source_end(&content, end));
-            if !content.is_empty() {
-                let kind = BlockKind::Paragraph {
-                    content,
-                    tight: true,
-                };
-                blocks.push(Block { kind, blank_before });
+            self.position = self.position.max(end);
+            if content.start < content.end {
+                let tight = true;
+                self.push(BlockKind::Paragraph { content, tight }, blank_before);
             }
             return true;
         }
         let Some((event, range)) = self.events.next() else {
             return false;
         };
-        *position = (*position).max(range.end);
-        let mut after = Vec::new();
-        let kind = match event {
-            Event::Start(Tag::List(first_number)) => {
-                // The parser can put a definition after a list in the range of
-                // the list.
-                let (list, end) = self.list(first_number, &mut after);
-                *position = end.unwrap_or(*position);
-                BlockKind::List(list)
+        self.position = self.position.max(range.end);
+        match event {
+            Event::Start(Tag::List(first_number)) => self.list(first_number, blank_before),
+            Event::Start(tag) => self.block(tag, range, blank_before),
+            _ => {
+                self.push(BlockKind::Rule, blank_before);
             }
-            Event::Start(tag) => self.block(tag, range),
-            _ => BlockKind::Rule,
-        };
-        blocks.push(Block { kind, blank_before });
-        blocks.append(&mut after);
+        }
         true
     }
 
     /// Converts a block that is not a list.
-    fn block(&mut self, tag: Tag<'a>, range: Range<usize>) -> BlockKind<'a> {
+    fn block(&mut self, tag: Tag<'a>, range: Range<usize>, blank_before: bool) {
         let Range { start, end } = range;
         match tag {
             Tag::Heading {
@@ -272,12 +290,13 @@ impl<'a> Builder<'a> {
                     .or_else(|| {
                         heading_attributes(id.as_deref(), &classes, &attrs).map(Cow::Owned)
                     });
-                BlockKind::Heading(Heading {
-                    level: level as usize,
+                let kind = BlockKind::Heading {
+                    level: level as u8,
                     content,
                     closed: attributes.is_none() && tail.contains('#'),
                     attributes,
-                })
+                };
+                self.push(kind, blank_before);
             }
             Tag::BlockQuote(kind) => {
                 let alert = kind.map(alert_label);
@@ -285,21 +304,18 @@ impl<'a> Builder<'a> {
                     Some(_) => self.after(start..end, "]"),
                     None => start,
                 };
-                BlockKind::Quote {
-                    alert,
-                    blocks: self.blocks(content..end),
-                }
+                let quote = self.push(BlockKind::Quote { alert }, blank_before);
+                self.blocks(content..end);
+                self.close(quote);
             }
             Tag::CodeBlock(kind) => {
                 let info = matches!(kind, CodeBlockKind::Fenced(_)).then(|| {
                     let line = self.text[start..end].lines().next().unwrap_or_default();
                     let fence = line.chars().next().unwrap_or('`');
-                    Cow::Borrowed(line.trim_start_matches(fence).trim_matches([' ', '\t']))
+                    line.trim_start_matches(fence).trim_matches([' ', '\t'])
                 });
-                BlockKind::Code {
-                    info,
-                    text: self.plain_text(),
-                }
+                let text = self.plain_text();
+                self.push(BlockKind::Code { info, text }, blank_before);
             }
             Tag::HtmlBlock => {
                 let trimmed = match self.plain_text() {
@@ -309,95 +325,100 @@ impl<'a> Builder<'a> {
                         Cow::Owned(s)
                     }
                 };
-                BlockKind::Html(trimmed)
+                self.push(BlockKind::Html(trimmed), blank_before);
             }
             Tag::FootnoteDefinition(label) => {
                 let content = self.after(start..end, "]:");
-                BlockKind::Footnote {
-                    label: cow_str(label),
-                    blocks: self.blocks(content..end),
-                }
+                let label = cow_str(label);
+                let footnote = self.push(BlockKind::Footnote { label }, blank_before);
+                self.blocks(content..end);
+                self.close(footnote);
             }
-            Tag::DefinitionList => BlockKind::DefinitionList(self.definition_list()),
+            Tag::DefinitionList => {
+                let list = self.push(BlockKind::DefinitionList, blank_before);
+                self.definition_list();
+                self.close(list);
+            }
             Tag::Table(alignments) => {
-                let mut rows = Vec::new();
+                let table = self.push(BlockKind::Table { alignments }, blank_before);
                 while let Some((_, range)) = self.events.next_child() {
-                    rows.push(self.row(range.end));
+                    self.row(range.end);
                 }
-                BlockKind::Table(Table { alignments, rows })
+                self.close(table);
             }
-            _ => BlockKind::Paragraph {
-                content: self.children(start).0,
-                tight: false,
-            },
+            _ => {
+                let (content, _) = self.children(start);
+                let tight = false;
+                self.push(BlockKind::Paragraph { content, tight }, blank_before);
+            }
         }
     }
 
-    fn definition_list(&mut self) -> Vec<DefinitionPart<'a>> {
-        let mut parts = Vec::new();
+    fn definition_list(&mut self) {
         while let Some((event, range)) = self.events.next_child() {
-            parts.push(match event {
-                Event::Start(Tag::DefinitionListTitle) => {
-                    DefinitionPart::Term(self.children(range.start).0)
-                }
-                _ => {
-                    let content = self.after(range.clone(), ":");
-                    DefinitionPart::Definition {
-                        blocks: self.blocks(content..range.end),
-                        blank_before: self.is_after_blank_line(range.start),
-                    }
-                }
-            });
+            if let Event::Start(Tag::DefinitionListTitle) = event {
+                let (content, _) = self.children(range.start);
+                self.push(BlockKind::Term(content), false);
+                continue;
+            }
+            let content = self.after(range.clone(), ":");
+            let blank_before = self.is_after_blank_line(range.start);
+            let definition = self.push(BlockKind::Definition, blank_before);
+            self.blocks(content..range.end);
+            self.close(definition);
         }
-        parts
     }
 
-    /// Converts the items of a list. Also returns the end of the last item.
-    ///
-    /// The parser can put a definition between two items. Such definitions go
-    /// into `after`.
-    fn list(
-        &mut self,
-        first_number: Option<u64>,
-        after: &mut Vec<Block<'a>>,
-    ) -> (List<'a>, Option<usize>) {
+    /// Converts a list and the definitions between its items.
+    fn list(&mut self, first_number: Option<u64>, blank_before: bool) {
+        let list = self.push(BlockKind::Rule, blank_before);
         let mut constant = false;
-        let mut items: Vec<Item<'a>> = Vec::new();
         // The parser puts paragraphs in the items of a loose list only. If the
         // list has no text, the blank lines show if the list is loose.
         let mut tight = None;
         let mut has_blank_line = false;
-        let mut previous_end = None;
+        // The parser can put a definition between two items, or after the last
+        // item in the range of the list. These definitions go after the list.
+        let mut after = Vec::new();
+        let mut item_count = 0;
         while let Some((_, range)) = self.events.next_child() {
-            if let Some(previous_end) = previous_end {
-                self.definitions_in(previous_end..range.start, after);
-                if items.len() == 1 && first_number.is_some() {
+            if item_count > 0 {
+                let block_count = self.tree.blocks.len();
+                self.definitions_in(self.position..range.start);
+                after.extend(self.tree.blocks.drain(block_count..));
+                if item_count == 1 && first_number.is_some() {
                     constant = self.item_number(range.clone()) == first_number;
                 }
                 if tight.is_none() {
                     has_blank_line |= self.is_after_blank_line(range.start);
                 }
             }
-            previous_end = Some(range.end);
+            item_count += 1;
+            self.position = range.end;
             let item = self.item(range);
             if tight.is_none() {
-                tight = item.blocks.iter().find_map(|block| match block.kind {
-                    BlockKind::Paragraph { tight, .. } => Some(tight),
-                    _ => None,
-                });
-                has_blank_line |= item.blocks.iter().skip(1).any(|block| block.blank_before);
+                for (index, (block, _)) in siblings(&self.tree.blocks[item + 1..]).enumerate() {
+                    has_blank_line |= index > 0 && block.blank_before;
+                    if let BlockKind::Paragraph {
+                        tight: is_tight, ..
+                    } = block.kind
+                    {
+                        tight = Some(is_tight);
+                        break;
+                    }
+                }
             }
-            items.push(item);
         }
-        let list = List {
+        self.tree.blocks[list].kind = BlockKind::List {
             numbering: first_number.map(|start| Numbering { start, constant }),
             loose: tight.map_or(has_blank_line, |tight| !tight),
-            items,
         };
-        (list, previous_end)
+        self.close(list);
+        self.tree.blocks.append(&mut after);
     }
 
-    fn item(&mut self, range: Range<usize>) -> Item<'a> {
+    /// Converts a list item. Returns the index of the block.
+    fn item(&mut self, range: Range<usize>) -> usize {
         let Range { start, end } = range;
         let checkbox = self.checkbox();
         let content = match checkbox {
@@ -410,10 +431,11 @@ impl<'a> Builder<'a> {
                 (end - marker.len() + 1).min(end)
             }
         };
-        Item {
-            checked: checkbox.map(|(checked, _)| checked),
-            blocks: self.blocks(content..end),
-        }
+        let checked = checkbox.map(|(checked, _)| checked);
+        let item = self.push(BlockKind::Item { checked }, false);
+        self.blocks(content..end);
+        self.close(item);
+        item
     }
 
     /// Finds the checkbox of the item whose children are the next events.
@@ -438,42 +460,70 @@ impl<'a> Builder<'a> {
         text[..len].parse().ok()
     }
 
-    /// Converts the cells of a table row. `end` is the end of the row.
-    fn row(&mut self, end: usize) -> Row<'a> {
-        let mut cells = Vec::new();
+    /// Converts a table row and its cells. `end` is the end of the row.
+    fn row(&mut self, end: usize) {
+        let row = self.push(BlockKind::Row { extra: Vec::new() }, false);
         let mut cells_end = end;
         while let Some((_, range)) = self.events.next_child() {
             cells_end = range.end.min(end);
-            cells.push(self.children(range.start).0);
+            let (content, _) = self.children(range.start);
+            self.push(BlockKind::Cell(content), false);
         }
-        let extra = match self.text[cells_end..end].trim().strip_prefix('|') {
-            Some(extra) => {
-                let mut extra = split_cells(extra);
-                if extra.last().is_some_and(|cell| cell.is_empty()) {
-                    extra.pop();
-                }
-                extra
+        self.close(row);
+        if let Some(text) = self.text[cells_end..end].trim().strip_prefix('|') {
+            let mut extra = split_cells(text);
+            if extra.last().is_some_and(|cell| cell.is_empty()) {
+                extra.pop();
             }
-            None => Vec::new(),
-        };
-        Row { cells, extra }
+            self.tree.blocks[row].kind = BlockKind::Row { extra };
+        }
     }
 
     /// Converts all children of a node that has only inline content. Also
     /// returns the end of the last child, or `start` if there are no children.
-    fn children(&mut self, start: usize) -> (Vec<Inline<'a>>, usize) {
-        let inlines = self.inlines(start);
+    fn children(&mut self, start: usize) -> (Content, usize) {
+        let first = self.tree.inlines.len();
+        let end = self.inline_siblings(start);
         self.events.next();
-        inlines
+        (self.content_from(first), end)
     }
 
     /// Converts the next inline events, up to a block or the end of the current
-    /// node. Also returns the end of the last one, or `start` if there are none.
-    fn inlines(&mut self, start: usize) -> (Vec<Inline<'a>>, usize) {
-        let mut inlines = Vec::new();
+    /// node. Also returns the end of the last one in the input, which includes
+    /// the `[]` of a collapsed link.
+    fn inlines(&mut self, start: usize) -> (Content, usize) {
+        let first = self.tree.inlines.len();
+        let end = self.inline_siblings(start);
+        let content = self.content_from(first);
+        let is_collapsed = matches!(
+            siblings(self.tree.content(content)).last(),
+            Some((&Inline::Link { index, .. }, _))
+                if self.tree.links[index as usize].kind == LinkType::Collapsed
+        );
+        // The range from the parser excludes these characters.
+        if is_collapsed && self.text[end..].starts_with("[]") {
+            (content, end + 2)
+        } else {
+            (content, end)
+        }
+    }
+
+    /// Returns the content that starts with the inline at `first`.
+    fn content_from(&self, first: usize) -> Content {
+        Content {
+            start: first as u32,
+            end: self.tree.inlines.len() as u32,
+        }
+    }
+
+    /// Adds the next inline events, up to a block or the end of the current node.
+    /// Returns the end of the last one, or `start` if there are none.
+    fn inline_siblings(&mut self, start: usize) -> usize {
         let mut previous_end = start;
         let mut is_first = true;
-        // The range of the last inline, if it is text that is a part of the input.
+        let mut is_after_text = false;
+        // The range of the previous inline, if it is text that is a part of the
+        // input.
         let mut last_text: Option<Range<usize>> = None;
         while let Some((event, Range { start, end })) = self.events.next_inline() {
             let after_gap = is_first || previous_end < start;
@@ -482,42 +532,42 @@ impl<'a> Builder<'a> {
             if let Event::Text(value) = event {
                 let start = self.source_start(after_gap, start);
                 let source = &self.text[start..end];
-                if let Some(Inline::Text {
-                    source: last_source,
-                    value: last_value,
-                }) = inlines.last_mut()
+                if is_after_text
+                    && let Some(Inline::Text { source: last, .. }) = self.tree.inlines.last_mut()
                 {
                     match &mut last_text {
                         Some(range) if range.end == start => {
                             range.end = end;
-                            *last_source = Cow::Borrowed(&self.text[range.clone()]);
+                            *last = Cow::Borrowed(&self.text[range.clone()]);
                         }
                         _ => {
                             last_text = None;
-                            last_source.to_mut().push_str(source);
+                            last.to_mut().push_str(source);
                         }
                     }
-                    if self.need_values {
-                        last_value.to_mut().push_str(&value);
+                    if self.need_values
+                        && let Some(last) = self.tree.values.last_mut()
+                    {
+                        last.to_mut().push_str(&value);
                     }
                 } else {
+                    is_after_text = true;
                     last_text = Some(start..end);
-                    inlines.push(Inline::Text {
+                    self.tree.inlines.push(Inline::Text {
                         source: Cow::Borrowed(source),
-                        value: if self.need_values {
-                            cow_str(value)
-                        } else {
-                            Cow::Borrowed("")
-                        },
+                        value: self.tree.values.len() as u32,
                     });
+                    if self.need_values {
+                        self.tree.values.push(cow_str(value));
+                    }
                 }
                 continue;
             }
             let source = &self.text[start..end];
-            inlines.push(match event {
+            let inline = match event {
                 Event::Code(text) => Inline::Code {
                     text: cow_str(text),
-                    fence_len: source.len() - source.trim_start_matches('`').len(),
+                    fence_len: (source.len() - source.trim_start_matches('`').len()) as u32,
                 },
                 Event::InlineMath(text) => Inline::Math {
                     display: false,
@@ -535,17 +585,22 @@ impl<'a> Builder<'a> {
                 Event::HardBreak => Inline::HardBreak {
                     after_space: self.text[start..].starts_with(' '),
                 },
-                Event::Start(tag) => self.inline_container(tag, start..end),
+                Event::Start(tag) => {
+                    self.inline_container(tag, start..end);
+                    is_after_text = false;
+                    continue;
+                }
                 // `item` reads the checkbox. The other events cannot occur here.
                 Event::Text(_) | Event::End(_) | Event::Rule | Event::TaskListMarker(_) => continue,
-            });
+            };
+            is_after_text = false;
+            self.tree.inlines.push(inline);
         }
-        (inlines, previous_end)
+        previous_end
     }
 
-    fn inline_container(&mut self, tag: Tag<'a>, range: Range<usize>) -> Inline<'a> {
+    fn inline_container(&mut self, tag: Tag<'a>, range: Range<usize>) {
         let source = &self.text[range.clone()];
-        let (content, _) = self.children(range.start);
         let is_image = matches!(tag, Tag::Image { .. });
         let (kind, max_delimiter) = match tag {
             Tag::Link {
@@ -569,14 +624,18 @@ impl<'a> Builder<'a> {
                     source = Cow::Owned(collapse_whitespace(&source).into_owned());
                     dest = Cow::Owned(collapse_whitespace(&dest).into_owned());
                 }
-                return Inline::Link(Link {
+                let index = self.tree.links.len() as u32;
+                self.tree.links.push(Link {
                     image: is_image,
                     kind: link_type,
                     dest,
                     title: cow_str(title),
                     label: collapse_whitespace_cow(id),
                     source,
-                    content,
+                });
+                return self.with_children(range.start, |descendants| Inline::Link {
+                    index,
+                    descendants,
                 });
             }
             Tag::Strong => (SpanKind::Strong, 2),
@@ -592,11 +651,21 @@ impl<'a> Builder<'a> {
             .take(max_delimiter)
             .take_while(|&byte| byte == &bytes[0])
             .count();
-        Inline::Span {
+        let delimiter = &source[..delimiter_len];
+        self.with_children(range.start, |descendants| Inline::Span {
             kind,
-            delimiter: &source[..delimiter_len],
-            content,
-        }
+            delimiter,
+            descendants,
+        });
+    }
+
+    /// Adds an inline and its children, which are the next events. `node` makes
+    /// the inline from the number of its descendants.
+    fn with_children(&mut self, start: usize, node: impl FnOnce(u32) -> Inline<'a>) {
+        let index = self.tree.inlines.len();
+        self.tree.inlines.push(Inline::SoftBreak);
+        let (content, _) = self.children(start);
+        self.tree.inlines[index] = node(content.end - content.start);
     }
 
     /// Returns the text of a node without the indentation of its container.
@@ -659,26 +728,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Returns the end of inline content, which includes the `[]` of a collapsed
-    /// link. `end` is the end from the parser, which excludes these characters.
-    fn source_end(&self, content: &[Inline<'_>], end: usize) -> usize {
-        let is_collapsed = matches!(
-            content.last(),
-            Some(Inline::Link(Link {
-                kind: LinkType::Collapsed,
-                ..
-            }))
-        );
-        if is_collapsed && self.text[end..].starts_with("[]") {
-            end + 2
-        } else {
-            end
-        }
-    }
-
     /// Adds the link reference definitions in `range`, which is a part of the
     /// text without nodes.
-    fn definitions_in(&mut self, range: Range<usize>, blocks: &mut Vec<Block<'a>>) {
+    fn definitions_in(&mut self, range: Range<usize>) {
         let mut position = range.start;
         while position < range.end {
             let rest = &self.text[position..range.end];
@@ -693,7 +745,7 @@ impl<'a> Builder<'a> {
                 None => self.ignored_text(position..range.end),
             };
             position = end.max(position + 1);
-            blocks.push(Block { kind, blank_before });
+            self.push(kind, blank_before);
         }
     }
 
@@ -719,9 +771,9 @@ impl<'a> Builder<'a> {
                 if text[..definition.span.start].trim().is_empty()
                     && text[definition.span.end..].trim().is_empty() =>
             {
-                link_definition_owned(label, &definition.dest, definition.title.as_deref())
+                link_definition(label, &definition.dest, definition.title.as_deref())
             }
-            _ => BlockKind::Ignored(Cow::Owned(text.trim_end().to_owned())),
+            _ => BlockKind::Ignored(text.trim_end().to_owned()),
         };
         (end, kind)
     }
@@ -800,12 +852,12 @@ fn is_inline(event: &Event<'_>) -> bool {
     }
 }
 
-fn link_definition_owned(label: &str, dest: &str, title: Option<&str>) -> BlockKind<'static> {
-    BlockKind::LinkDefinition {
-        label: Cow::Owned(collapse_whitespace(label).into_owned()),
-        dest: Cow::Owned(dest.to_owned()),
-        title: Cow::Owned(title.unwrap_or_default().to_owned()),
-    }
+fn link_definition(label: &str, dest: &str, title: Option<&str>) -> BlockKind<'static> {
+    BlockKind::LinkDefinition(Box::new(LinkDefinition {
+        label: collapse_whitespace(label).into_owned(),
+        dest: dest.to_owned(),
+        title: title.unwrap_or_default().to_owned(),
+    }))
 }
 
 fn heading_attributes(
