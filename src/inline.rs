@@ -22,7 +22,7 @@ pub(crate) struct Style {
 }
 
 /// Converts all inline content of a paragraph, a heading, or a table cell.
-pub(crate) fn fragments<'a>(content: &'a [Inline], mut style: Style) -> Vec<Fragment<'a>> {
+pub(crate) fn fragments<'a>(content: &'a [Inline<'a>], mut style: Style) -> Vec<Fragment<'a>> {
     // Many Markdown tools make a link from a plain URL. A new delimiter or a
     // new escape can damage the URL.
     if !style.keep_markers && has_fragile_url(content) {
@@ -47,7 +47,7 @@ fn contains_url(text: &str) -> bool {
 }
 
 /// Returns true if there is a plain URL that contains or touches a delimiter.
-fn has_fragile_url(content: &[Inline]) -> bool {
+fn has_fragile_url(content: &[Inline<'_>]) -> bool {
     content
         .iter()
         .enumerate()
@@ -76,7 +76,7 @@ fn has_fragile_url(content: &[Inline]) -> bool {
 
 /// Finds the delimiters that are active in the content. Literal characters
 /// need an escape only if they can match one of these.
-fn collect_delimiters(content: &[Inline], delimiters: &mut DelimiterSet) {
+fn collect_delimiters(content: &[Inline<'_>], delimiters: &mut DelimiterSet) {
     for inline in content {
         match inline {
             Inline::Span { kind, content, .. } => {
@@ -102,7 +102,7 @@ struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     /// Writes `content`. `next` is the character after the content.
-    fn inlines(&mut self, content: &'a [Inline], next: Option<char>) {
+    fn inlines(&mut self, content: &'a [Inline<'a>], next: Option<char>) {
         for (index, inline) in content.iter().enumerate() {
             let next = content
                 .get(index + 1)
@@ -111,7 +111,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn inline(&mut self, inline: &'a Inline, next: Option<char>) {
+    fn inline(&mut self, inline: &'a Inline<'a>, next: Option<char>) {
         match inline {
             Inline::Text { source, .. } => self.text(source, next),
             Inline::Code { text, fence_len } => {
@@ -216,7 +216,7 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn link(&mut self, link: &'a Link) {
+    fn link(&mut self, link: &'a Link<'a>) {
         let open = if link.image { "![" } else { "[" };
         match link.kind {
             LinkType::Autolink | LinkType::Email | LinkType::WikiLink { .. } => {
@@ -296,7 +296,7 @@ impl<'a> Writer<'a> {
     }
 
     /// Predicts the first character of the output for `inline`.
-    fn first_char(&self, inline: &Inline) -> Option<char> {
+    fn first_char(&self, inline: &Inline<'_>) -> Option<char> {
         match inline {
             // `escape_delimiters` always escapes a delimiter next to a span.
             Inline::Text { source, .. } => source

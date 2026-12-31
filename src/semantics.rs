@@ -69,7 +69,7 @@ pub(crate) enum Token {
 
 /// Returns the meaning of a document. If `wrap` permits new line breaks in
 /// paragraphs, a soft line break is the same as a space.
-pub(crate) fn tokens(blocks: &[Block], wrap: Wrap) -> Vec<Token> {
+pub(crate) fn tokens(blocks: &[Block<'_>], wrap: Wrap) -> Vec<Token> {
     let mut writer = Writer {
         tokens: Vec::new(),
         ignore_breaks: wrap != Wrap::Preserve,
@@ -84,13 +84,13 @@ struct Writer {
 }
 
 impl Writer {
-    fn blocks(&mut self, blocks: &[Block]) {
+    fn blocks(&mut self, blocks: &[Block<'_>]) {
         for block in blocks {
             self.block(&block.kind);
         }
     }
 
-    fn block(&mut self, block: &BlockKind) {
+    fn block(&mut self, block: &BlockKind<'_>) {
         match block {
             BlockKind::Paragraph { content, tight } => {
                 self.leaf(
@@ -102,21 +102,21 @@ impl Writer {
             BlockKind::Heading(heading) => {
                 let token = Token::Heading {
                     level: heading.level,
-                    attributes: heading.attributes.clone(),
+                    attributes: heading.attributes.as_deref().map(str::to_owned),
                 };
                 self.leaf(token, &heading.content, true);
             }
             BlockKind::Quote { alert, blocks } => self.container(Token::Quote(*alert), blocks),
             BlockKind::Code { info, text } => {
-                let mut text = text.clone();
+                let mut text = text.as_ref().to_owned();
                 // Code without a closing fence can lack the last newline.
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
                 }
-                let info = info.clone().unwrap_or_default();
+                let info = info.as_deref().unwrap_or_default().to_owned();
                 self.tokens.push(Token::CodeBlock { info, text });
             }
-            BlockKind::Html(html) => self.tokens.push(Token::HtmlBlock(html.clone())),
+            BlockKind::Html(html) => self.tokens.push(Token::HtmlBlock(html.as_ref().to_owned())),
             BlockKind::List(list) => {
                 let start = list.numbering.as_ref().map(|numbering| numbering.start);
                 self.tokens.push(Token::List { start });
@@ -127,7 +127,7 @@ impl Writer {
                 self.tokens.push(Token::End);
             }
             BlockKind::Footnote { label, blocks } => {
-                self.container(Token::Footnote(label.clone()), blocks);
+                self.container(Token::Footnote(label.as_ref().to_owned()), blocks);
             }
             BlockKind::DefinitionList(parts) => {
                 self.tokens.push(Token::DefinitionList);
@@ -146,7 +146,7 @@ impl Writer {
             BlockKind::Table(table) => {
                 self.tokens.push(Token::Table(table.alignments.clone()));
                 for row in &table.rows {
-                    let extra = row.extra.clone();
+                    let extra = row.extra.iter().map(|s| s.as_ref().to_owned()).collect();
                     self.tokens.push(Token::Row { extra });
                     for cell in &row.cells {
                         self.leaf(Token::Cell, cell, true);
@@ -158,29 +158,29 @@ impl Writer {
             BlockKind::Rule => self.tokens.push(Token::Rule),
             BlockKind::LinkDefinition { label, dest, title } => {
                 self.tokens.push(Token::LinkDefinition {
-                    label: label.clone(),
-                    dest: dest.clone(),
-                    title: title.clone(),
+                    label: label.as_ref().to_owned(),
+                    dest: dest.as_ref().to_owned(),
+                    title: title.as_ref().to_owned(),
                 });
             }
-            BlockKind::Ignored(text) => self.tokens.push(Token::Ignored(text.clone())),
+            BlockKind::Ignored(text) => self.tokens.push(Token::Ignored(text.as_ref().to_owned())),
         }
     }
 
-    fn container(&mut self, token: Token, blocks: &[Block]) {
+    fn container(&mut self, token: Token, blocks: &[Block<'_>]) {
         self.tokens.push(token);
         self.blocks(blocks);
         self.tokens.push(Token::End);
     }
 
-    fn leaf(&mut self, token: Token, content: &[Inline], ignore_breaks: bool) {
+    fn leaf(&mut self, token: Token, content: &[Inline<'_>], ignore_breaks: bool) {
         self.tokens.push(token);
         self.inlines(content, ignore_breaks);
         self.trim_space();
         self.tokens.push(Token::End);
     }
 
-    fn inlines(&mut self, content: &[Inline], ignore_breaks: bool) {
+    fn inlines(&mut self, content: &[Inline<'_>], ignore_breaks: bool) {
         for inline in content {
             let token = match inline {
                 Inline::Text { value, .. } => {
@@ -200,9 +200,9 @@ impl Writer {
                     self.tokens.push(Token::Link {
                         image: link.image,
                         kind: link.kind,
-                        dest: link.dest.clone(),
-                        title: link.title.clone(),
-                        label: link.label.clone(),
+                        dest: link.dest.as_ref().to_owned(),
+                        title: link.title.as_ref().to_owned(),
+                        label: link.label.as_ref().to_owned(),
                     });
                     self.inlines(&link.content, ignore_breaks);
                     Token::End
@@ -215,13 +215,15 @@ impl Writer {
                     self.trim_space();
                     Token::HardBreak
                 }
-                Inline::Code { text, .. } => Token::Code(text.clone()),
+                Inline::Code { text, .. } => Token::Code(text.as_ref().to_owned()),
                 Inline::Html(html) => Token::Html(trim_lines(html)),
                 Inline::Math { display, text } => Token::Math {
                     display: *display,
                     text: trim_lines(text),
                 },
-                Inline::FootnoteReference(label) => Token::FootnoteReference(label.clone()),
+                Inline::FootnoteReference(label) => {
+                    Token::FootnoteReference(label.as_ref().to_owned())
+                }
             };
             self.tokens.push(token);
         }

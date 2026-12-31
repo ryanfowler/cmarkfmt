@@ -1,39 +1,52 @@
 //! The parts of a file that are not Markdown: the byte order mark, the line
 //! endings, and the front matter.
 
+use std::borrow::Cow;
+
 use crate::{LineEnding, Syntax};
 
 const BOM: char = '\u{feff}';
 
-pub(crate) struct Document {
+pub(crate) struct Document<'a> {
     has_bom: bool,
     uses_crlf: bool,
     /// The front matter with its delimiters, without a final newline.
-    pub(crate) front_matter: Option<String>,
+    pub(crate) front_matter: Option<Cow<'a, str>>,
     /// The Markdown text. All line endings are `\n`.
-    pub(crate) body: String,
+    pub(crate) body: Cow<'a, str>,
     syntax: Syntax,
 }
 
-impl Document {
-    pub(crate) fn new(input: &str, syntax: Syntax) -> Self {
+impl<'a> Document<'a> {
+    pub(crate) fn new(input: &'a str, syntax: Syntax) -> Self {
         let text = input.strip_prefix(BOM);
         let has_bom = text.is_some();
         let text = text.unwrap_or(input);
         let uses_crlf = text
             .find(['\r', '\n'])
             .is_some_and(|at| text[at..].starts_with("\r\n"));
-        let mut body = normalize_newlines(text);
-        // The parser reads some elements differently without a final newline.
-        if !body.is_empty() && !body.ends_with('\n') {
-            body.push('\n');
-        }
-
-        let front_matter = front_matter_len(&body, syntax).map(|len| {
-            let rest = body.split_off(len);
-            let front_matter = std::mem::replace(&mut body, rest);
-            front_matter.trim_end().to_owned()
-        });
+        let needs_newline = !text.is_empty() && !text.ends_with('\n');
+        let (front_matter, body) = if !text.contains('\r') && !needs_newline {
+            match front_matter_len(text, syntax) {
+                Some(len) => (
+                    Some(Cow::Borrowed(text[..len].trim_end())),
+                    Cow::Borrowed(&text[len..]),
+                ),
+                None => (None, Cow::Borrowed(text)),
+            }
+        } else {
+            let mut body = normalize_newlines(text).into_owned();
+            // The parser reads some elements differently without a final newline.
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            let front_matter = front_matter_len(&body, syntax).map(|len| {
+                let rest = body.split_off(len);
+                let front_matter = std::mem::replace(&mut body, rest);
+                Cow::Owned(front_matter.trim_end().to_owned())
+            });
+            (front_matter, Cow::Owned(body))
+        };
         Document {
             has_bom,
             uses_crlf,
@@ -77,11 +90,11 @@ impl Document {
     }
 }
 
-pub(crate) fn normalize_newlines(text: &str) -> String {
+pub(crate) fn normalize_newlines(text: &str) -> Cow<'_, str> {
     if text.contains('\r') {
-        text.replace("\r\n", "\n").replace('\r', "\n")
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
-        text.to_owned()
+        Cow::Borrowed(text)
     }
 }
 
