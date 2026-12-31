@@ -79,6 +79,13 @@ pub(crate) fn single_line_into(output: &mut String, fragments: &[Fragment<'_>]) 
     true
 }
 
+/// Reusable scratch buffers for [`lines_into`].
+#[derive(Default)]
+pub(crate) struct LayoutScratch {
+    line: String,
+    word_buf: String,
+}
+
 /// Appends the content as the lines of a paragraph to `output`.
 ///
 /// `at_line_start` is false if there is other text before the content on its
@@ -89,6 +96,7 @@ pub(crate) fn lines_into(
     wrap: Wrap,
     syntax: Syntax,
     at_line_start: bool,
+    scratch: &mut LayoutScratch,
 ) {
     // A new line break could change this text into a link definition or a fence.
     let wrap = match wrap {
@@ -96,10 +104,12 @@ pub(crate) fn lines_into(
         _ => wrap,
     };
     let output_start = output.len();
+    scratch.line.clear();
+    let word_buf = &mut scratch.word_buf;
     let mut layout = Layout {
         output,
         output_start,
-        line: String::new(),
+        line: &mut scratch.line,
         current_width: 0,
         track_width: matches!(wrap, Wrap::Width(_)),
         line_escapable: false,
@@ -107,7 +117,6 @@ pub(crate) fn lines_into(
         at_line_start,
     };
     let mut break_pending = false;
-    let mut word_buf = String::new();
     let mut index = 0;
     while index < fragments.len() {
         match &fragments[index] {
@@ -122,18 +131,25 @@ pub(crate) fn lines_into(
                         word_buf.push_str(text);
                         index += 1;
                     }
-                    &word_buf
+                    word_buf.as_str()
                 } else {
                     index += 1;
                     text.as_ref()
                 };
+                let mut known_single_line_width = None;
                 let breaks = !layout.line.is_empty()
                     && match wrap {
                         Wrap::Preserve => break_pending,
                         Wrap::Never => false,
                         Wrap::Width(width) => {
-                            let first = text.split('\n').next().unwrap_or_default();
-                            layout.line_width() + 1 + display_width(first) > width
+                            let first_width = if let Some(nl) = text.find('\n') {
+                                display_width(&text[..nl])
+                            } else {
+                                let w = display_width(text);
+                                known_single_line_width = Some(w);
+                                w
+                            };
+                            layout.line_width() + 1 + first_width > width
                                 && !layout.is_html_tag()
                                 && !interrupts_paragraph(text, syntax)
                                 && !interrupts_paragraph_with_x(text, syntax)
@@ -149,7 +165,12 @@ pub(crate) fn lines_into(
                 if layout.line.is_empty() {
                     layout.line_escapable = escapable;
                 }
-                layout.push(text);
+                if let Some(w) = known_single_line_width {
+                    layout.line.push_str(text);
+                    layout.current_width += w;
+                } else {
+                    layout.push(text);
+                }
                 break_pending = false;
             }
             Fragment::Space => {
@@ -208,7 +229,7 @@ struct Layout<'a> {
     output: &'a mut String,
     /// Byte offset in `output` where this paragraph starts.
     output_start: usize,
-    line: String,
+    line: &'a mut String,
     /// Display width of the portion of `line` after its last `\n`.
     current_width: usize,
     /// True if `current_width` needs to be maintained (for `Wrap::Width`).
@@ -247,14 +268,21 @@ impl Layout<'_> {
     /// paragraph.
     fn is_block_start_with_x(&self) -> bool {
         if self.is_first_line() {
-            self.at_line_start && starts_block_with_x(&self.line, self.syntax)
+            self.at_line_start && starts_block_with_x(self.line, self.syntax)
         } else {
-            interrupts_paragraph_with_x(&self.line, self.syntax)
+            interrupts_paragraph_with_x(self.line, self.syntax)
         }
     }
 
     /// Adds text to the line. The text can contain line breaks.
     fn push(&mut self, text: &str) {
+        if !text.contains('\n') {
+            self.line.push_str(text);
+            if self.track_width {
+                self.current_width += display_width(text);
+            }
+            return;
+        }
         for (index, line) in text.split('\n').enumerate() {
             if index > 0 {
                 self.line.push('\n');
@@ -296,7 +324,7 @@ impl Layout<'_> {
         if self.line.is_empty() {
             return;
         }
-        let is_block_start = self.is_block_start(&self.line);
+        let is_block_start = self.is_block_start(self.line);
         let is_first = self.is_first_line();
         if !is_first {
             self.output.push('\n');
@@ -304,12 +332,12 @@ impl Layout<'_> {
         // A backslash has no effect if backticks close a code span.
         let can_escape = self.line_escapable && (is_first || !self.line.starts_with('`'));
         if is_block_start && can_escape {
-            push_escaped_line_start(self.output, &self.line);
+            push_escaped_line_start(self.output, self.line);
         } else {
             if is_block_start && !is_first {
                 self.output.push_str(INDENT);
             }
-            self.output.push_str(&self.line);
+            self.output.push_str(self.line);
         }
         self.line.clear();
         self.current_width = 0;

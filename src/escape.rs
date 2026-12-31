@@ -386,14 +386,14 @@ pub(crate) fn push_link_target(output: &mut String, dest: &str, title: &str) {
     push_destination(output, dest);
     if !title.is_empty() {
         let quote = if title.contains('"') && !title.contains('\'') {
-            '\''
+            b'\''
         } else {
-            '"'
+            b'"'
         };
         output.push(' ');
-        output.push(quote);
+        output.push(quote as char);
         push_escaped(output, title, &[quote]);
-        output.push(quote);
+        output.push(quote as char);
     }
 }
 
@@ -402,50 +402,84 @@ fn push_destination(output: &mut String, dest: &str) {
         push_escaped(output, dest, &[]);
     } else {
         output.push('<');
-        push_escaped(output, dest, &['<', '>']);
+        push_escaped(output, dest, b"<>");
         output.push('>');
     }
 }
 
 fn can_be_bare(dest: &str) -> bool {
+    if dest.is_empty() || dest.starts_with('<') {
+        return false;
+    }
     let mut depth = 0;
-    for c in dest.chars() {
-        match c {
-            '(' if depth == MAX_PARENTHESES => return false,
-            '(' => depth += 1,
-            ')' if depth == 0 => return false,
-            ')' => depth -= 1,
-            c if c.is_whitespace() || c.is_control() => return false,
-            _ => {}
+    if dest.is_ascii() {
+        for &b in dest.as_bytes() {
+            match b {
+                b'(' if depth == MAX_PARENTHESES => return false,
+                b'(' => depth += 1,
+                b')' if depth == 0 => return false,
+                b')' => depth -= 1,
+                b if b <= 0x20 || b == 0x7f => return false,
+                _ => {}
+            }
+        }
+    } else {
+        for c in dest.chars() {
+            match c {
+                '(' if depth == MAX_PARENTHESES => return false,
+                '(' => depth += 1,
+                ')' if depth == 0 => return false,
+                ')' => depth -= 1,
+                c if c.is_whitespace() || c.is_control() => return false,
+                _ => {}
+            }
         }
     }
-    depth == 0 && !dest.is_empty() && !dest.starts_with('<')
+    depth == 0
 }
 
-/// Appends text to a destination or a title. Escapes the characters in
+/// Appends text to a destination or a title. Escapes the ASCII bytes in
 /// `special` and all text that looks like an escape or an entity.
-fn push_escaped(output: &mut String, text: &str, special: &[char]) {
-    for (index, c) in text.char_indices() {
-        let rest = &text[index + c.len_utf8()..];
-        match c {
+fn push_escaped(output: &mut String, text: &str, special: &[u8]) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let replacement = match b {
             // A line break could start a new block or end the paragraph.
-            '\n' => output.push_str("&#10;"),
-            '\r' => output.push_str("&#13;"),
-            '&' if starts_with_entity_name(rest) => output.push_str("&amp;"),
-            '\\' if rest
-                .chars()
-                .next()
-                .is_none_or(|next| next.is_ascii_punctuation() || next == '\n') =>
+            b'\n' => Some("&#10;"),
+            b'\r' => Some("&#13;"),
+            b'&' if starts_with_entity_name(&text[i + 1..]) => Some("&amp;"),
+            b'\\'
+                if text[i + 1..]
+                    .chars()
+                    .next()
+                    .is_none_or(|next| next.is_ascii_punctuation() || next == '\n') =>
             {
-                output.push_str("\\\\");
+                Some("\\\\")
             }
+            _ if special.contains(&b) => None,
             _ => {
-                if special.contains(&c) {
-                    output.push('\\');
-                }
-                output.push(c);
+                i += 1;
+                continue;
+            }
+        };
+        if i > start {
+            output.push_str(&text[start..i]);
+        }
+        match replacement {
+            Some(rep) => output.push_str(rep),
+            None => {
+                output.push('\\');
+                output.push(b as char);
             }
         }
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        output.push_str(&text[start..]);
     }
 }
 

@@ -6,7 +6,7 @@ use crate::escape::{
     code_fence_len, escape_line_start, is_alert_label, is_thematic_break, push_link_target,
 };
 use crate::inline::{self, Style};
-use crate::layout::{self, Fragment};
+use crate::layout::{self, Fragment, LayoutScratch};
 use crate::tree::*;
 use crate::{Bullet, Emphasis, Syntax, Wrap, table};
 
@@ -53,15 +53,25 @@ impl Context {
     }
 }
 
+/// Reusable scratch buffers shared across a single document render.
+struct RenderScratch<'a> {
+    fragments: Vec<Fragment<'a>>,
+    layout: LayoutScratch,
+}
+
 impl Renderer {
     /// Renders a document. The output ends with a newline if it is not empty.
-    pub(crate) fn document(
+    pub(crate) fn document<'a>(
         &self,
-        blocks: &[Block<'_>],
+        blocks: &'a [Block<'a>],
         has_front_matter: bool,
         capacity_hint: usize,
     ) -> String {
         let mut output = String::with_capacity(capacity_hint.saturating_add(capacity_hint / 8));
+        let mut scratch = RenderScratch {
+            fragments: Vec::new(),
+            layout: LayoutScratch::default(),
+        };
         self.blocks_into(
             blocks,
             Context {
@@ -72,6 +82,7 @@ impl Renderer {
                 after_checkbox: false,
             },
             &mut output,
+            &mut scratch,
         );
         if !output.is_empty() {
             output.push('\n');
@@ -79,13 +90,24 @@ impl Renderer {
         output
     }
 
-    fn blocks(&self, blocks: &[Block<'_>], context: Context) -> String {
+    fn blocks<'a>(
+        &self,
+        blocks: &'a [Block<'a>],
+        context: Context,
+        scratch: &mut RenderScratch<'a>,
+    ) -> String {
         let mut output = String::new();
-        self.blocks_into(blocks, context, &mut output);
+        self.blocks_into(blocks, context, &mut output, scratch);
         output
     }
 
-    fn blocks_into(&self, blocks: &[Block<'_>], context: Context, output: &mut String) {
+    fn blocks_into<'a>(
+        &self,
+        blocks: &'a [Block<'a>],
+        context: Context,
+        output: &mut String,
+        scratch: &mut RenderScratch<'a>,
+    ) {
         let mut previous: Option<&Block> = None;
         // The marker of the previous block, if that block is a list.
         let mut list_marker = None;
@@ -106,11 +128,11 @@ impl Renderer {
             match &block.kind {
                 BlockKind::Paragraph { content, .. } => {
                     let at_line_start = previous.is_some() || !context.after_checkbox;
-                    self.paragraph_into(content, context.indent, at_line_start, output);
+                    self.paragraph_into(content, context.indent, at_line_start, output, scratch);
                 }
-                BlockKind::Heading(heading) => self.heading_into(heading, output),
+                BlockKind::Heading(heading) => self.heading_into(heading, output, scratch),
                 BlockKind::Quote { alert, blocks } => {
-                    let mut content = self.blocks(blocks, context.nested(2));
+                    let mut content = self.blocks(blocks, context.nested(2), scratch);
                     if alert.is_none() && is_alert_label(&content) {
                         content = escape_line_start(&content);
                     }
@@ -165,11 +187,11 @@ impl Renderer {
                         Some(_) => previous_marker,
                     };
                     let marker = self.list_marker(list, avoid);
-                    self.list_into(list, marker, context, output);
+                    self.list_into(list, marker, context, output, scratch);
                     list_marker = Some(marker);
                 }
                 BlockKind::Footnote { label, blocks } => {
-                    let content = self.blocks(blocks, context.nested(4));
+                    let content = self.blocks(blocks, context.nested(4), scratch);
                     let mut prefix = String::with_capacity(label.len() + 5);
                     prefix.push_str("[^");
                     prefix.push_str(label);
@@ -177,9 +199,9 @@ impl Renderer {
                     push_prefixed(output, &content, &prefix, "    ");
                 }
                 BlockKind::DefinitionList(parts) => {
-                    self.definition_list_into(parts, context, output);
+                    self.definition_list_into(parts, context, output, scratch);
                 }
-                BlockKind::Table(table) => self.table_into(table, output),
+                BlockKind::Table(table) => self.table_into(table, output, scratch),
                 BlockKind::Rule => {
                     // `---` can also be front matter, a heading underline, or a
                     // part of the item marker.
@@ -201,43 +223,63 @@ impl Renderer {
         }
     }
 
-    fn fragments<'a>(&self, content: &'a [Inline<'a>], in_table: bool) -> Vec<Fragment<'a>> {
+    fn fill_fragments<'a>(
+        &self,
+        content: &'a [Inline<'a>],
+        in_table: bool,
+        fragments: &mut Vec<Fragment<'a>>,
+    ) {
         let style = Style {
             emphasis: self.emphasis,
             keep_markers: self.keep_markers,
             in_table,
         };
-        inline::fragments(content, style)
+        inline::fragments_into(content, style, fragments);
     }
 
-    fn paragraph_into(
+    fn paragraph_into<'a>(
         &self,
-        content: &[Inline<'_>],
+        content: &'a [Inline<'a>],
         indent: usize,
         at_line_start: bool,
         output: &mut String,
+        scratch: &mut RenderScratch<'a>,
     ) {
         let wrap = match self.wrap {
             Wrap::Width(width) => Wrap::Width(width.saturating_sub(indent)),
             wrap => wrap,
         };
+        self.fill_fragments(content, false, &mut scratch.fragments);
         layout::lines_into(
             output,
-            &self.fragments(content, false),
+            &scratch.fragments,
             wrap,
             self.syntax,
             at_line_start,
+            &mut scratch.layout,
         );
     }
 
-    fn heading_into(&self, heading: &Heading<'_>, output: &mut String) {
-        let fragments = self.fragments(&heading.content, false);
+    fn heading_into<'a>(
+        &self,
+        heading: &'a Heading<'a>,
+        output: &mut String,
+        scratch: &mut RenderScratch<'a>,
+    ) {
+        self.fill_fragments(&heading.content, false, &mut scratch.fragments);
         let mut text = String::new();
-        let underline = if layout::single_line_into(&mut text, &fragments) {
+        let underline = if layout::single_line_into(&mut text, &scratch.fragments) {
             None
         } else {
             // Only a heading with an underline can have more than one line.
-            layout::lines_into(&mut text, &fragments, Wrap::Preserve, self.syntax, true);
+            layout::lines_into(
+                &mut text,
+                &scratch.fragments,
+                Wrap::Preserve,
+                self.syntax,
+                true,
+                &mut scratch.layout,
+            );
             Some(if heading.level == 1 { "===" } else { "---" })
         };
         if underline.is_none() {
@@ -291,7 +333,14 @@ impl Renderer {
         }
     }
 
-    fn list_into(&self, list: &List<'_>, marker: char, context: Context, output: &mut String) {
+    fn list_into<'a>(
+        &self,
+        list: &'a List<'a>,
+        marker: char,
+        context: Context,
+        output: &mut String,
+        scratch: &mut RenderScratch<'a>,
+    ) {
         let mut prefix = String::with_capacity(12);
         let mut first_prefix = String::new();
         let mut content = String::new();
@@ -322,6 +371,7 @@ impl Renderer {
                     ..context.nested(prefix.len())
                 },
                 &mut content,
+                scratch,
             );
             // For example, `* **` is a thematic break and not an item.
             let starts_with_text = matches!(
@@ -363,11 +413,12 @@ impl Renderer {
         }
     }
 
-    fn definition_list_into(
+    fn definition_list_into<'a>(
         &self,
-        parts: &[DefinitionPart<'_>],
+        parts: &'a [DefinitionPart<'a>],
         context: Context,
         output: &mut String,
+        scratch: &mut RenderScratch<'a>,
     ) {
         let mut content = String::new();
         for (index, part) in parts.iter().enumerate() {
@@ -382,7 +433,7 @@ impl Renderer {
                     if index > 0 {
                         output.push_str(if after_empty { "\n" } else { "\n\n" });
                     }
-                    self.paragraph_into(term_content, context.indent, true, output);
+                    self.paragraph_into(term_content, context.indent, true, output, scratch);
                 }
                 DefinitionPart::Definition {
                     blocks,
@@ -397,14 +448,19 @@ impl Renderer {
                         ..context.nested(2)
                     };
                     content.clear();
-                    self.blocks_into(blocks, context, &mut content);
+                    self.blocks_into(blocks, context, &mut content, scratch);
                     push_prefixed(output, &content, ": ", "  ");
                 }
             }
         }
     }
 
-    fn table_into(&self, table: &Table<'_>, output: &mut String) {
+    fn table_into<'a>(
+        &self,
+        table: &'a Table<'a>,
+        output: &mut String,
+        scratch: &mut RenderScratch<'a>,
+    ) {
         let num_rows = table.rows.len();
         let total_cells: usize = table
             .rows
@@ -419,10 +475,17 @@ impl Renderer {
         buf.row_offsets.push(0);
         for row in &table.rows {
             for cell in &row.cells {
-                let fragments = self.fragments(cell, true);
+                self.fill_fragments(cell, true, &mut scratch.fragments);
                 let start = buf.text.len();
-                if !layout::single_line_into(&mut buf.text, &fragments) {
-                    layout::lines_into(&mut buf.text, &fragments, Wrap::Never, self.syntax, false);
+                if !layout::single_line_into(&mut buf.text, &scratch.fragments) {
+                    layout::lines_into(
+                        &mut buf.text,
+                        &scratch.fragments,
+                        Wrap::Never,
+                        self.syntax,
+                        false,
+                        &mut scratch.layout,
+                    );
                     if buf.text[start..].contains('\n') {
                         let replaced = buf.text[start..].replace('\n', " ");
                         buf.text.truncate(start);

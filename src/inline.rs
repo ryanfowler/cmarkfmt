@@ -21,8 +21,14 @@ pub(crate) struct Style {
     pub(crate) in_table: bool,
 }
 
-/// Converts all inline content of a paragraph, a heading, or a table cell.
-pub(crate) fn fragments<'a>(content: &'a [Inline<'a>], mut style: Style) -> Vec<Fragment<'a>> {
+/// Converts all inline content of a paragraph, a heading, or a table cell,
+/// reusing `fragments`.
+pub(crate) fn fragments_into<'a>(
+    content: &'a [Inline<'a>],
+    mut style: Style,
+    fragments: &mut Vec<Fragment<'a>>,
+) {
+    fragments.clear();
     // Many Markdown tools make a link from a plain URL. A new delimiter or a
     // new escape can damage the URL.
     if !style.keep_markers && has_fragile_url(content) {
@@ -35,10 +41,9 @@ pub(crate) fn fragments<'a>(content: &'a [Inline<'a>], mut style: Style) -> Vec<
     let mut writer = Writer {
         style,
         delimiters,
-        fragments: Vec::with_capacity(content.len() * 2),
+        fragments,
     };
     writer.inlines(content, None);
-    writer.fragments
 }
 
 #[inline]
@@ -94,13 +99,13 @@ fn collect_delimiters(content: &[Inline<'_>], delimiters: &mut DelimiterSet) {
     }
 }
 
-struct Writer<'a> {
+struct Writer<'a, 'b> {
     style: Style,
     delimiters: DelimiterSet,
-    fragments: Vec<Fragment<'a>>,
+    fragments: &'b mut Vec<Fragment<'a>>,
 }
 
-impl<'a> Writer<'a> {
+impl<'a> Writer<'a, '_> {
     /// Writes `content`. `next` is the character after the content.
     fn inlines(&mut self, content: &'a [Inline<'a>], next: Option<char>) {
         for (index, inline) in content.iter().enumerate() {
@@ -175,15 +180,23 @@ impl<'a> Writer<'a> {
         let after = next.unwrap_or(' ');
         match escape_delimiters(source, self.delimiters, before, after) {
             Cow::Borrowed(text) => {
-                let mut is_first = true;
-                for word in text.split([' ', '\t', '\n']) {
-                    if !is_first {
+                let bytes = text.as_bytes();
+                let mut start = 0;
+                let mut i = 0;
+                while i < bytes.len() {
+                    if matches!(bytes[i], b' ' | b'\t' | b'\n') {
+                        if i > start {
+                            self.solid(Cow::Borrowed(&text[start..i]), true);
+                        }
                         self.fragments.push(Fragment::Space);
+                        i += 1;
+                        start = i;
+                    } else {
+                        i += 1;
                     }
-                    is_first = false;
-                    if !word.is_empty() {
-                        self.solid(Cow::Borrowed(word), true);
-                    }
+                }
+                if i > start {
+                    self.solid(Cow::Borrowed(&text[start..i]), true);
                 }
             }
             Cow::Owned(text) => {
