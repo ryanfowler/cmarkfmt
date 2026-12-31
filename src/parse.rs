@@ -5,7 +5,7 @@
 //! that information from the input text.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use pulldown_cmark::{
@@ -169,13 +169,13 @@ struct Builder<'a> {
     /// children of a node also takes the end of that node.
     events: Events<'a>,
     tree: Tree<'a>,
-    /// Link reference definitions that are not in the tree yet. The key is the
-    /// start position. The value holds the end position.
-    definitions: BTreeMap<usize, (usize, BlockKind<'a>)>,
+    /// The link reference definitions in the order of the input. A definition
+    /// that is already in the tree is `None`.
+    definitions: Vec<(Range<usize>, Option<BlockKind<'a>>)>,
     /// The end of the previous child of the current block container.
     position: usize,
-    /// The column at which the current block starts.
-    column: usize,
+    /// The position at which the current block starts.
+    block_start: usize,
     /// True if `Tree::values` must be populated.
     need_values: bool,
 }
@@ -183,27 +183,23 @@ struct Builder<'a> {
 impl<'a> Builder<'a> {
     fn new(text: &'a str, syntax: Syntax, need_values: bool) -> Self {
         let parser = Parser::new_ext(text, options(syntax));
-        let definitions = parser
+        let mut definitions: Vec<_> = parser
             .reference_definitions()
             .iter()
             .map(|(label, definition)| {
-                let span = definition.span.clone();
-                (
-                    span.start,
-                    (
-                        span.end,
-                        link_definition(label, &definition.dest, definition.title.as_deref()),
-                    ),
-                )
+                let title = definition.title.as_deref();
+                let kind = link_definition(label, &definition.dest, title);
+                (definition.span.clone(), Some(kind))
             })
             .collect();
+        definitions.sort_unstable_by_key(|(range, _)| range.start);
         Builder {
             text,
             events: Events::new(parser),
             tree: Tree::default(),
             definitions,
             position: 0,
-            column: 0,
+            block_start: 0,
             need_values,
         }
     }
@@ -216,7 +212,10 @@ impl<'a> Builder<'a> {
         self.definitions_in(self.position..self.text.len());
         // All definitions should be in the tree now. If the position of one is
         // unexpected, keep it at the end of the document.
-        for (_, kind) in std::mem::take(&mut self.definitions).into_values() {
+        for kind in std::mem::take(&mut self.definitions)
+            .into_iter()
+            .filter_map(|(_, kind)| kind)
+        {
             self.push(kind, true);
         }
         Ok(())
@@ -257,7 +256,7 @@ impl<'a> Builder<'a> {
         let start = range.start;
         let source_start = self.source_start(is_text, start);
         self.definitions_in(self.position..source_start);
-        self.column = self.column_of(start);
+        self.block_start = start;
         let blank_before = self.is_after_blank_line(start);
         if is_inline(&event) {
             // The text of a tight list item is not in a paragraph node.
@@ -661,7 +660,11 @@ impl<'a> Builder<'a> {
                 title,
                 id,
             } => {
-                let mut source = self.multiline(source, Cow::Borrowed(source), "");
+                let mut source = Cow::Borrowed(source);
+                // The output does not contain the source of an inline link.
+                if link_type != LinkType::Inline {
+                    source = self.multiline(&source, source.clone(), "");
+                }
                 let mut dest = cow_str(dest_url);
                 // The parser puts the line breaks of a wikilink, and the
                 // indentation after them, in the destination.
@@ -726,6 +729,7 @@ impl<'a> Builder<'a> {
     }
 
     fn strip_multiline_indent(&self, source: &str, delimiter: &str) -> String {
+        let column = self.column_of(self.block_start);
         let source = source.strip_prefix(delimiter).unwrap_or(source);
         let source = source.strip_suffix(delimiter).unwrap_or(source);
         let mut output = String::with_capacity(source.len());
@@ -737,7 +741,7 @@ impl<'a> Builder<'a> {
             output.push('\n');
             let prefix = line
                 .bytes()
-                .take(self.column)
+                .take(column)
                 .take_while(|&byte| matches!(byte, b' ' | b'\t' | b'>'))
                 .count();
             output.push_str(&line[prefix..]);
@@ -780,19 +784,27 @@ impl<'a> Builder<'a> {
         let mut position = range.start;
         while position < range.end {
             let rest = &self.text[position..range.end];
-            let content = rest.trim_start_matches(is_prefix);
-            if content.is_empty() {
+            let Some(len) = rest.bytes().position(|byte| !is_prefix(byte.into())) else {
                 return;
-            }
-            position = range.end - content.len();
-            let blank_before = self.is_after_blank_line(position);
-            let (end, kind) = match self.definitions.remove(&position) {
-                Some(definition) => definition,
-                None => self.ignored_text(position..range.end),
             };
+            position += len;
+            let blank_before = self.is_after_blank_line(position);
+            let (end, kind) = self
+                .take_definition(position)
+                .unwrap_or_else(|| self.ignored_text(position..range.end));
             position = end.max(position + 1);
             self.push(kind, blank_before);
         }
+    }
+
+    /// Removes the definition that starts at `position`. Also returns its end.
+    fn take_definition(&mut self, position: usize) -> Option<(usize, BlockKind<'a>)> {
+        let index = self
+            .definitions
+            .binary_search_by_key(&position, |(range, _)| range.start)
+            .ok()?;
+        let (range, kind) = &mut self.definitions[index];
+        Some((range.end, kind.take()?))
     }
 
     /// Reads text that the parser ignores. This is usually a definition whose
@@ -833,19 +845,21 @@ impl<'a> Builder<'a> {
     }
 
     fn is_after_blank_line(&self, position: usize) -> bool {
-        let Some(line_start) = self.text[..position].rfind('\n') else {
-            return false;
-        };
-        let before = &self.text[..line_start];
-        let previous = &before[before.rfind('\n').map_or(0, |index| index + 1)..];
-        previous.trim_start_matches(PREFIX).is_empty()
+        // Usually, only a few bytes are necessary to find the result.
+        let mut before = self.text.as_bytes()[..position].iter().rev();
+        before.any(|&byte| byte == b'\n')
+            && before
+                .find(|byte| !PREFIX.contains(&char::from(**byte)))
+                .is_none_or(|&byte| byte == b'\n')
     }
 
     /// Joins the content of a code block or an HTML block.
     fn plain_text(&mut self) -> Cow<'a, str> {
         let mut output = Cow::Borrowed("");
+        // The position of `output`, if it is a part of the input.
+        let mut position: Option<Range<usize>> = None;
         let mut has_html = false;
-        while let Some((event, _)) = self.events.next_child() {
+        while let Some((event, range)) = self.events.next_child() {
             let text = match event {
                 Event::Html(html) => {
                     // A text node before the first HTML node is the indentation
@@ -859,10 +873,20 @@ impl<'a> Builder<'a> {
                 Event::Text(text) => text,
                 _ => continue,
             };
-            if output.is_empty() {
-                output = cow_str(text);
-            } else {
-                output.to_mut().push_str(&text);
+            let is_input = self.text.as_bytes()[range.clone()] == *text.as_bytes();
+            match &mut position {
+                _ if output.is_empty() => {
+                    output = cow_str(text);
+                    position = is_input.then_some(range);
+                }
+                Some(position) if is_input && position.end == range.start => {
+                    position.end = range.end;
+                    output = Cow::Borrowed(&self.text[position.clone()]);
+                }
+                _ => {
+                    position = None;
+                    output.to_mut().push_str(&text);
+                }
             }
         }
         output

@@ -413,6 +413,9 @@ fn shortest_backtick_fence(text: &str) -> usize {
 /// Returns the length of the shortest fence of `marker` characters that `text`
 /// cannot close.
 pub(crate) fn code_fence_len(text: &str, marker: char) -> usize {
+    if !text.contains(marker) {
+        return 3;
+    }
     let longest = text
         .lines()
         .map(|line| {
@@ -441,7 +444,11 @@ pub(crate) fn push_link_target(output: &mut String, dest: &str, title: &str) {
 }
 
 fn push_destination(output: &mut String, dest: &str) {
-    if can_be_bare(dest) {
+    // Most destinations need only this one pass.
+    let is_simple = |byte: u8| SIMPLE_IN_DESTINATION[byte as usize];
+    if !dest.is_empty() && dest.bytes().all(is_simple) {
+        output.push_str(dest);
+    } else if can_be_bare(dest) {
         push_escaped(output, dest, &[]);
     } else {
         output.push('<');
@@ -449,6 +456,17 @@ fn push_destination(output: &mut String, dest: &str) {
         output.push('>');
     }
 }
+
+/// The bytes that have no special meaning in a destination.
+const SIMPLE_IN_DESTINATION: [bool; 256] = {
+    let mut simple = [false; 256];
+    let mut byte = b'!';
+    while byte <= b'~' {
+        simple[byte as usize] = !matches!(byte, b'(' | b')' | b'<' | b'>' | b'&' | b'\\');
+        byte += 1;
+    }
+    simple
+};
 
 fn can_be_bare(dest: &str) -> bool {
     if dest.is_empty() || dest.starts_with('<') {
