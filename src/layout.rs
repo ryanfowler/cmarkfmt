@@ -14,7 +14,12 @@ const INDENT: &str = "    ";
 
 /// Returns the display width of `text`, using a fast path for printable ASCII.
 pub(crate) fn display_width(text: &str) -> usize {
-    if text.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+    let is_ascii_printable = text.as_bytes().chunks(64).all(|chunk| {
+        chunk
+            .iter()
+            .fold(true, |ok, &b| ok & (0x20..=0x7e).contains(&b))
+    });
+    if is_ascii_printable {
         text.len()
     } else {
         text.width()
@@ -58,6 +63,8 @@ pub(crate) struct LineWriter<'o> {
     word: &'o mut String,
     /// True if the next text of the current word must go into `word`.
     is_buffered: bool,
+    /// True if `word` contains a line break.
+    word_has_newline: bool,
     /// True if the start of the current word is already in `output`.
     is_word_started: bool,
     /// True if a backslash can escape the first character of the current word.
@@ -99,6 +106,7 @@ impl<'o> LineWriter<'o> {
             is_line_complete: false,
             word: buffer,
             is_buffered: false,
+            word_has_newline: false,
             is_word_started: false,
             word_escapable: false,
             line_escapable: false,
@@ -117,6 +125,29 @@ impl<'o> LineWriter<'o> {
     /// must not put spaces in text.
     pub(crate) fn needs_words(&self) -> bool {
         matches!(self.wrap, Wrap::Width(_))
+    }
+
+    /// Returns true if a word is currently in progress.
+    pub(crate) fn in_word(&self) -> bool {
+        self.last == Last::Text
+    }
+
+    /// Appends a complete word that contains no line breaks, followed by a
+    /// space. The caller must ensure there is no word already in progress.
+    pub(crate) fn push_word_and_space(&mut self, word: &str, escapable: bool) {
+        debug_assert!(self.last != Last::Text);
+        self.word_escapable = escapable;
+        if self.needs_words() {
+            let word_width = display_width(word);
+            self.start_word(self.is_too_wide(word, word_width));
+            self.output.text.push_str(word);
+            self.width += word_width;
+        } else {
+            self.start_word(self.break_pending && self.wrap == Wrap::Preserve);
+            self.output.text.push_str(word);
+        }
+        self.last_text_escapable = Some(escapable);
+        self.last = Last::Space;
     }
 
     /// Returns the last character, or `None` if there is no content yet.
@@ -161,6 +192,7 @@ impl<'o> LineWriter<'o> {
             self.is_single_line = false;
             // A change to one of the new lines needs the end of the word.
             self.is_buffered = true;
+            self.word_has_newline = true;
         }
         self.text(false).push_str(text);
     }
@@ -246,29 +278,55 @@ impl<'o> LineWriter<'o> {
             return;
         }
         let word = std::mem::take(self.word);
-        if !self.is_word_started {
-            self.start_word(self.is_too_wide(&word));
+        let has_newline = std::mem::replace(&mut self.word_has_newline, false);
+        if has_newline {
+            if !self.is_word_started {
+                let first_line = word.split('\n').next().unwrap_or_default();
+                let first_width = if self.needs_words() {
+                    display_width(first_line)
+                } else {
+                    0
+                };
+                self.start_word(self.is_too_wide(&word, first_width));
+            }
+            self.push_lines(&word);
+        } else if self.needs_words() {
+            let word_width = display_width(&word);
+            if !self.is_word_started {
+                self.start_word(self.is_too_wide(&word, word_width));
+            }
+            self.output.text.push_str(&word);
+            self.width += word_width;
+        } else {
+            if !self.is_word_started {
+                self.start_word(false);
+            }
+            self.output.text.push_str(&word);
         }
-        self.push_lines(&word);
         *self.word = word;
         self.word.clear();
         self.is_buffered = false;
     }
 
-    /// Returns true if `word` must go on the next line.
-    fn is_too_wide(&self, word: &str) -> bool {
+    /// Returns true if `word` must go on the next line. `first_line_width` is
+    /// the display width of the first line of `word`.
+    fn is_too_wide(&self, word: &str, first_line_width: usize) -> bool {
         let Wrap::Width(max_width) = self.wrap else {
             return false;
         };
         if self.line().is_empty() {
             return false;
         }
-        // This includes the escape that the line needs with the word.
-        let is_escaped = self.line_escapable && self.is_block_start_with_x();
-        let line_width = self.width + usize::from(is_escaped);
-        let first_line = word.split('\n').next().unwrap_or_default();
-        line_width + 1 + display_width(first_line) > max_width
-            && !self.is_html_tag()
+        let needed = self.width + 1 + first_line_width;
+        if needed < max_width {
+            return false;
+        }
+        // Only at the exact width limit can a 1-column line-start escape push
+        // the line over `max_width`.
+        if needed == max_width && !(self.line_escapable && self.is_block_start_with_x()) {
+            return false;
+        }
+        !self.is_html_tag()
             && !interrupts_paragraph(word, self.syntax)
             && !interrupts_paragraph_with_x(word, self.syntax)
     }
