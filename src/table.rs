@@ -4,6 +4,8 @@ use std::ops::Range;
 
 use pulldown_cmark::Alignment;
 
+use crate::output::Output;
+
 /// The narrowest column that can hold each delimiter, for example `:-:`.
 const MIN_WIDTH: usize = 3;
 
@@ -17,36 +19,38 @@ const MAX_PADDING_RATIO: usize = 8;
 /// Flat storage for rendered table cells and their precomputed display widths.
 pub(crate) struct TableBuf {
     /// Concatenated Markdown for all cells.
-    pub(crate) text: String,
-    /// `(byte range in text, display width)` for each cell, row-major.
+    pub(crate) content: Output,
+    /// The byte range in `content.text` and the display width of each cell,
+    /// row-major.
     pub(crate) cells: Vec<(Range<usize>, usize)>,
     /// Start index in `cells` for each row, with a trailing sentinel `cells.len()`.
     pub(crate) row_offsets: Vec<usize>,
 }
 
 /// Renders a table into `output`. The first row in `table` is the header.
-pub(crate) fn render_into(output: &mut String, alignments: &[Alignment], table: &TableBuf) {
+pub(crate) fn render_into(output: &mut Output, alignments: &[Alignment], table: &TableBuf) {
     let widths = column_widths(alignments.len(), table);
     let num_rows = table.row_offsets.len().saturating_sub(1);
     for row_idx in 0..num_rows {
         if row_idx > 0 {
-            output.push('\n');
+            output.new_line();
         }
-        output.push('|');
+        output.text.push('|');
         let start = table.row_offsets[row_idx];
         let end = table.row_offsets[row_idx + 1];
         for (column, (range, cell_width)) in table.cells[start..end].iter().enumerate() {
             let width = widths.get(column).copied().unwrap_or(0);
             let padding = width.saturating_sub(*cell_width);
-            output.push(' ');
-            output.push_str(&table.text[range.clone()]);
+            output.text.push(' ');
+            output.text.push_str(&table.content.text[range.clone()]);
             for _ in 0..padding {
-                output.push(' ');
+                output.text.push(' ');
             }
-            output.push_str(" |");
+            output.text.push_str(" |");
         }
         if row_idx == 0 {
-            output.push_str("\n|");
+            output.new_line();
+            output.text.push('|');
             for (alignment, &width) in alignments.iter().zip(&widths) {
                 let (left, right) = match alignment {
                     Alignment::None => ('-', '-'),
@@ -54,13 +58,13 @@ pub(crate) fn render_into(output: &mut String, alignments: &[Alignment], table: 
                     Alignment::Center => (':', ':'),
                     Alignment::Right => ('-', ':'),
                 };
-                output.push(' ');
-                output.push(left);
+                output.text.push(' ');
+                output.text.push(left);
                 for _ in 0..(width - 2) {
-                    output.push('-');
+                    output.text.push('-');
                 }
-                output.push(right);
-                output.push_str(" |");
+                output.text.push(right);
+                output.text.push_str(" |");
             }
         }
     }

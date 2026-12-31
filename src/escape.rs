@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use pulldown_cmark::Parser;
 
 use crate::Syntax;
+use crate::output::Output;
 
 /// The characters that can be a delimiter in one of the syntaxes.
 pub(crate) const DELIMITERS: [char; 5] = ['*', '_', '~', '^', '$'];
@@ -76,22 +77,22 @@ pub(crate) fn has_definition_label(text: &str) -> bool {
     })
 }
 
-/// Escapes the colon of a paragraph at `output[start..]` that would be a link
-/// definition.
+/// Escapes the colon of a paragraph at `output.text[start..]` that would be a
+/// link definition.
 ///
 /// The label can be a link, so an escape of the bracket is not always possible.
-pub(crate) fn escape_link_definition_at(output: &mut String, start: usize) {
-    let paragraph = &output[start..];
+pub(crate) fn escape_link_definition_at(output: &mut Output, start: usize) {
+    let paragraph = &output.text[start..];
     let Some(len) = label_len(paragraph) else {
         return;
     };
     if paragraph[len..].starts_with(':')
-        && Parser::new(paragraph)
+        && Parser::new(&output.without_prefix(start))
             .reference_definitions()
             .iter()
             .any(|(_, definition)| definition.span.start == 0)
     {
-        output.insert(start + len, '\\');
+        output.text.insert(start + len, '\\');
     }
 }
 

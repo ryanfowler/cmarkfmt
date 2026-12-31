@@ -9,6 +9,7 @@ use crate::escape::{
 };
 use crate::inline::{self, Style};
 use crate::layout::{self, LineWriter};
+use crate::output::Output;
 use crate::tree::*;
 use crate::{Bullet, Emphasis, Syntax, Wrap, table};
 
@@ -77,7 +78,7 @@ enum Previous {
 pub(crate) struct DocumentWriter<'a> {
     renderer: &'a Renderer,
     has_front_matter: bool,
-    output: String,
+    output: Output,
     previous: Option<Previous>,
     /// Memory for temporary text. No function keeps text in it.
     buffer: String,
@@ -88,7 +89,7 @@ impl<'a> DocumentWriter<'a> {
         DocumentWriter {
             renderer,
             has_front_matter,
-            output: String::with_capacity(input_len.saturating_add(input_len / 8)),
+            output: Output::with_capacity(input_len.saturating_add(input_len / 8)),
             previous: None,
             buffer: String::new(),
         }
@@ -114,11 +115,12 @@ impl<'a> DocumentWriter<'a> {
     }
 
     /// Returns the output. It ends with a newline if it is not empty.
-    pub(crate) fn finish(mut self) -> String {
-        if !self.output.is_empty() {
-            self.output.push('\n');
+    pub(crate) fn finish(self) -> String {
+        let mut text = self.output.text;
+        if !text.is_empty() {
+            text.push('\n');
         }
-        self.output
+        text
     }
 }
 
@@ -127,7 +129,7 @@ impl Renderer {
         &self,
         blocks: &'a [Block<'a>],
         context: Context<'a>,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) {
         self.blocks_after(&mut None, blocks, context, output, buffer);
@@ -139,7 +141,7 @@ impl Renderer {
         previous: &mut Option<Previous>,
         blocks: &'a [Block<'a>],
         context: Context<'a>,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) {
         for (block, children) in siblings(blocks) {
@@ -153,7 +155,7 @@ impl Renderer {
         block: &'a Block<'a>,
         children: &'a [Block<'a>],
         context: Context<'a>,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) -> Previous {
         let blank_line = previous.is_some_and(|previous| {
@@ -162,7 +164,7 @@ impl Renderer {
                 (Previous::Paragraph, BlockKind::LinkDefinition(_)) => true,
                 _ => !context.tight && needs_blank_line(previous, block, context.tree),
             };
-            output.push_str(if blank_line { "\n\n" } else { "\n" });
+            separate(output, blank_line);
             blank_line
         });
         match &block.kind {
@@ -190,26 +192,27 @@ impl Renderer {
                 );
             }
             BlockKind::Quote { alert } => {
-                if let Some(label) = alert {
-                    output.push_str("> [!");
-                    output.push_str(label);
-                    output.push(']');
-                    match children.first().map(|block| &block.kind) {
-                        None => return Previous::Other,
-                        // Some lists cannot interrupt a paragraph, and the
-                        // parser reads the label as a paragraph.
-                        Some(BlockKind::List { .. }) => output.push_str("\n>\n"),
-                        Some(_) => output.push('\n'),
+                output.text.push_str("> ");
+                output.nested("> ", |output| {
+                    let start = output.text.len();
+                    if let Some(label) = alert {
+                        output.text.push_str("[!");
+                        output.text.push_str(label);
+                        output.text.push(']');
+                        match children.first().map(|block| &block.kind) {
+                            None => return,
+                            // Some lists cannot interrupt a paragraph, and the
+                            // parser reads the label as a paragraph.
+                            Some(BlockKind::List { .. }) => output.blank_line(),
+                            Some(_) => output.new_line(),
+                        }
                     }
-                }
-                output.push_str("> ");
-                let start = output.len();
-                self.blocks_into(children, context.nested(2), output, buffer);
-                if alert.is_none() && is_alert_label(&output[start..]) {
-                    // This is the escape for a bracket.
-                    output.insert(start, '\\');
-                }
-                prefix_lines(output, start, "> ", buffer);
+                    self.blocks_into(children, context.nested(2), output, buffer);
+                    if alert.is_none() && is_alert_label(&output.text[start..]) {
+                        // This is the escape for a bracket.
+                        output.text.insert(start, '\\');
+                    }
+                });
             }
             BlockKind::Code { info, text } => {
                 let needs_fence = matches!(
@@ -218,16 +221,15 @@ impl Renderer {
                 );
                 match info {
                     None if !needs_fence => {
-                        output.push_str("    ");
-                        let start = output.len();
-                        output.push_str(text.strip_suffix('\n').unwrap_or(text));
-                        prefix_lines(output, start, "    ", buffer);
+                        let text = text.strip_suffix('\n').unwrap_or(text);
+                        output.text.push_str("    ");
+                        output.nested("    ", |output| output.push_lines(text));
                     }
                     _ => push_fenced(output, info.unwrap_or_default(), text),
                 }
             }
             BlockKind::Html(html) => {
-                output.push_str(html);
+                output.push_lines(html);
                 return Previous::Html;
             }
             BlockKind::List { numbering, loose } => {
@@ -245,12 +247,12 @@ impl Renderer {
                 return Previous::List { marker };
             }
             BlockKind::Footnote { label } => {
-                output.push_str("[^");
-                output.push_str(label);
-                output.push_str("]: ");
-                let start = output.len();
-                self.blocks_into(children, context.nested(4), output, buffer);
-                prefix_lines(output, start, "    ", buffer);
+                output.text.push_str("[^");
+                output.text.push_str(label);
+                output.text.push_str("]: ");
+                output.nested("    ", |output| {
+                    self.blocks_into(children, context.nested(4), output, buffer);
+                });
                 return Previous::Footnote;
             }
             BlockKind::DefinitionList => {
@@ -267,17 +269,19 @@ impl Renderer {
                     Some(_) => !blank_line,
                     None => context.file_start || context.bullet == Some('-'),
                 };
-                output.push_str(if is_ambiguous { "***" } else { "---" });
+                output
+                    .text
+                    .push_str(if is_ambiguous { "***" } else { "---" });
             }
             BlockKind::LinkDefinition(definition) => {
-                output.push('[');
-                output.push_str(&definition.label);
-                output.push_str("]: ");
-                push_link_target(output, &definition.dest, &definition.title);
+                output.text.push('[');
+                output.text.push_str(&definition.label);
+                output.text.push_str("]: ");
+                push_link_target(&mut output.text, &definition.dest, &definition.title);
                 return Previous::LinkDefinition;
             }
             BlockKind::Ignored(text) => {
-                output.push_str(text);
+                output.push_lines(text);
                 return Previous::Ignored;
             }
             BlockKind::Item { .. }
@@ -299,7 +303,7 @@ impl Renderer {
         wrap: Wrap,
         at_line_start: bool,
         in_table: bool,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) -> bool {
         let style = Style {
@@ -316,7 +320,7 @@ impl Renderer {
         content: Content,
         context: Context<'_>,
         at_line_start: bool,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) {
         let tree = context.tree;
@@ -330,9 +334,9 @@ impl Renderer {
                 Some(Inline::Text { source, .. }) if source.starts_with(char::is_alphanumeric)
             );
             if at_line_start && !starts_with_word {
-                let mut line = String::new();
+                let mut line = Output::default();
                 self.content_into(content, tree, Wrap::Never, false, false, &mut line, buffer);
-                if layout::is_fragile(&line) {
+                if layout::is_fragile(&line.text) {
                     wrap = Wrap::Preserve;
                 }
             }
@@ -348,47 +352,48 @@ impl Renderer {
         closed: bool,
         attributes: Option<&str>,
         tree: &Tree<'_>,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) {
-        let start = output.len();
+        let start = output.text.len();
         for _ in 0..level {
-            output.push('#');
+            output.text.push('#');
         }
-        output.push(' ');
-        let mut text_start = output.len();
+        output.text.push(' ');
+        let mut text_start = output.text.len();
         let is_single_line =
             self.content_into(content, tree, Wrap::Never, false, false, output, buffer);
         if is_single_line {
             // Without an escape, these characters would be a closing sequence.
-            let text = &output[text_start..];
+            let text = &output.text[text_start..];
             let before = text.trim_end_matches('#');
             if before.len() < text.len() && (before.is_empty() || before.ends_with(' ')) {
-                output.insert(output.len() - 1, '\\');
+                output.text.insert(output.text.len() - 1, '\\');
             }
         } else {
             // Only a heading with an underline can have more than one line.
-            output.truncate(start);
+            output.text.truncate(start);
             text_start = start;
             self.content_into(content, tree, Wrap::Preserve, true, false, output, buffer);
         }
-        let is_empty = output.len() == text_start;
+        let is_empty = output.text.len() == text_start;
         if let Some(attributes) = attributes {
             if let Some((Inline::HardBreak { .. }, _)) = siblings(content).last() {
-                output.push('\n');
+                output.new_line();
             } else if !is_empty {
-                output.push(' ');
+                output.text.push(' ');
             }
-            output.push_str(attributes);
-        } else if closed && output[text_start..].ends_with('}') {
+            output.text.push_str(attributes);
+        } else if closed && output.text[text_start..].ends_with('}') {
             // Without the closing sequence, this text would be an attribute.
-            output.push_str(" #");
+            output.text.push_str(" #");
         } else if is_empty && is_single_line {
             // Remove the space after the marker.
-            output.pop();
+            output.text.pop();
         }
         if !is_single_line {
-            output.push_str(if level == 1 { "\n===" } else { "\n---" });
+            output.new_line();
+            output.text.push_str(if level == 1 { "===" } else { "---" });
         }
     }
 
@@ -415,7 +420,7 @@ impl Renderer {
         loose: bool,
         marker: char,
         context: Context<'a>,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) {
         for (index, (item, children)) in siblings(items).enumerate() {
@@ -423,54 +428,51 @@ impl Renderer {
                 unreachable!("the children of a list are items");
             };
             if index > 0 {
-                output.push_str(if loose { "\n\n" } else { "\n" });
+                separate(output, loose);
             }
-            let item_start = output.len();
+            let item_start = output.text.len();
             match numbering {
-                None => output.push(marker),
+                None => output.text.push(marker),
                 Some(numbering) => {
                     let offset = if numbering.constant { 0 } else { index as u64 };
                     let number = numbering.start.saturating_add(offset).min(MAX_ITEM_NUMBER);
-                    let _ = write!(output, "{number}{marker}");
+                    let _ = write!(output.text, "{number}{marker}");
                 }
             }
-            output.push(' ');
-            let rest = &SPACES[..output.len() - item_start];
+            output.text.push(' ');
+            let indent = &SPACES[..output.text.len() - item_start];
             let starts_with_text = matches!(
                 children.first().map(|block| &block.kind),
                 Some(BlockKind::Paragraph { .. })
             );
-            if let Some(checked) = checked {
-                output.push_str(if checked { "[x]" } else { "[ ]" });
-                if starts_with_text {
-                    output.push(' ');
-                } else if !children.is_empty() {
-                    output.push('\n');
-                    output.push_str(rest);
+            let context = Context {
+                tight: !loose,
+                bullet: numbering.is_none().then_some(marker),
+                after_checkbox: checked.is_some(),
+                ..context.nested(indent.len())
+            };
+            output.nested(indent, |output| {
+                if let Some(checked) = checked {
+                    output.text.push_str(if checked { "[x]" } else { "[ ]" });
+                    if starts_with_text {
+                        output.text.push(' ');
+                    } else if !children.is_empty() {
+                        output.new_line();
+                    }
                 }
-            }
-            let start = output.len();
-            self.blocks_into(
-                children,
-                Context {
-                    tight: !loose,
-                    bullet: numbering.is_none().then_some(marker),
-                    after_checkbox: checked.is_some(),
-                    ..context.nested(rest.len())
-                },
-                output,
-                buffer,
-            );
-            // For example, `* **` is a thematic break and not an item.
-            if starts_with_text && checked.is_none() && numbering.is_none() {
-                let first_line = output[item_start..].split('\n').next().unwrap_or_default();
-                if is_thematic_break(first_line) {
-                    let content = escape_line_start(&output[start..]);
-                    output.truncate(start);
-                    output.push_str(&content);
+                let start = output.text.len();
+                self.blocks_into(children, context, output, buffer);
+                // For example, `* **` is a thematic break and not an item.
+                if starts_with_text && checked.is_none() && numbering.is_none() {
+                    let item = &output.text[item_start..];
+                    let first_line = item.split('\n').next().unwrap_or_default();
+                    if is_thematic_break(first_line) {
+                        let content = escape_line_start(&output.text[start..]);
+                        output.text.truncate(start);
+                        output.text.push_str(&content);
+                    }
                 }
-            }
-            prefix_lines(output, start, rest, buffer);
+            });
         }
     }
 
@@ -478,7 +480,7 @@ impl Renderer {
         &self,
         parts: &'a [Block<'a>],
         context: Context<'a>,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) {
         let mut is_first = true;
@@ -487,12 +489,12 @@ impl Renderer {
             if let BlockKind::Term(term) = part.kind {
                 if !is_first {
                     // A blank line after an empty definition ends the list.
-                    output.push_str(if after_empty { "\n" } else { "\n\n" });
+                    separate(output, !after_empty);
                 }
                 self.paragraph_into(term, context, true, output, buffer);
                 after_empty = false;
             } else {
-                output.push_str(if part.blank_before { "\n\n" } else { "\n" });
+                separate(output, part.blank_before);
                 let tight = siblings(children).any(|(block, _)| {
                     matches!(block.kind, BlockKind::Paragraph { tight: true, .. })
                 });
@@ -500,10 +502,10 @@ impl Renderer {
                     tight,
                     ..context.nested(2)
                 };
-                output.push_str(": ");
-                let start = output.len();
-                self.blocks_into(children, context, output, buffer);
-                prefix_lines(output, start, "  ", buffer);
+                output.text.push_str(": ");
+                output.nested("  ", |output| {
+                    self.blocks_into(children, context, output, buffer);
+                });
                 after_empty = children.is_empty();
             }
             is_first = false;
@@ -515,13 +517,13 @@ impl Renderer {
         alignments: &[Alignment],
         rows: &'a [Block<'a>],
         context: Context<'a>,
-        output: &mut String,
+        output: &mut Output,
         buffer: &mut String,
     ) {
         // This also counts the rows, but not the cells without a column.
         let estimated_cells = rows.len();
         let mut buf = table::TableBuf {
-            text: String::with_capacity(estimated_cells.saturating_mul(8)),
+            content: Output::with_capacity(estimated_cells.saturating_mul(8)),
             cells: Vec::with_capacity(estimated_cells),
             row_offsets: vec![0],
         };
@@ -531,7 +533,7 @@ impl Renderer {
                     unreachable!("the children of a row are cells");
                 };
                 let content = context.tree.content(content);
-                let start = buf.text.len();
+                let start = buf.content.text.len();
                 let tree = context.tree;
                 self.content_into(
                     content,
@@ -539,25 +541,25 @@ impl Renderer {
                     Wrap::Never,
                     false,
                     true,
-                    &mut buf.text,
+                    &mut buf.content,
                     buffer,
                 );
-                if buf.text[start..].contains('\n') {
-                    let replaced = buf.text[start..].replace('\n', " ");
-                    buf.text.truncate(start);
-                    buf.text.push_str(&replaced);
+                if buf.content.text[start..].contains('\n') {
+                    let replaced = buf.content.text[start..].replace('\n', " ");
+                    buf.content.text.truncate(start);
+                    buf.content.text.push_str(&replaced);
                 }
-                let end = buf.text.len();
-                let width = layout::display_width(&buf.text[start..end]);
+                let end = buf.content.text.len();
+                let width = layout::display_width(&buf.content.text[start..end]);
                 buf.cells.push((start..end, width));
             }
             let BlockKind::Row { extra } = &row.kind else {
                 unreachable!("the children of a table are rows");
             };
             for extra in extra {
-                let start = buf.text.len();
-                buf.text.push_str(extra);
-                let end = buf.text.len();
+                let start = buf.content.text.len();
+                buf.content.text.push_str(extra);
+                let end = buf.content.text.len();
                 let width = layout::display_width(extra);
                 buf.cells.push((start..end, width));
             }
@@ -585,65 +587,31 @@ fn needs_blank_line(previous: Previous, next: &Block<'_>, tree: &Tree<'_>) -> bo
     }
 }
 
-/// Adds a prefix to each line of `output[start..]` but the first, which already
-/// has its prefix. A line without content gets no trailing whitespace.
-fn prefix_lines(output: &mut String, start: usize, prefix: &str, buffer: &mut String) {
-    let tail_start = output[start..]
-        .find('\n')
-        .map_or(output.len(), |len| start + len);
-    buffer.clear();
-    buffer.push_str(&output[tail_start..]);
-    output.truncate(tail_start);
-    if tail_start == start {
-        output.truncate(output.trim_end_matches(' ').len());
-    }
-    // The text in the buffer starts with a line break.
-    for line in buffer.split('\n').skip(1) {
-        output.push('\n');
-        output.push_str(if line.is_empty() {
-            prefix.trim_end()
-        } else {
-            prefix
-        });
-        output.push_str(line);
+/// Starts a new line, after an empty line if `blank_line` is true.
+fn separate(output: &mut Output, blank_line: bool) {
+    if blank_line {
+        output.blank_line();
+    } else {
+        output.new_line();
     }
 }
 
-fn push_fenced(output: &mut String, info: &str, text: &str) {
+fn push_fenced(output: &mut Output, info: &str, text: &str) {
     let marker = if info.contains('`') { '~' } else { '`' };
     let fence_len = code_fence_len(text, marker);
     for _ in 0..fence_len {
-        output.push(marker);
+        output.text.push(marker);
     }
     if info.starts_with(marker) {
-        output.push(' ');
+        output.text.push(' ');
     }
-    output.push_str(info);
-    output.push('\n');
-    output.push_str(text);
-    if !text.is_empty() && !text.ends_with('\n') {
-        output.push('\n');
+    output.text.push_str(info);
+    if !text.is_empty() {
+        output.new_line();
+        output.push_lines(text.strip_suffix('\n').unwrap_or(text));
     }
+    output.new_line();
     for _ in 0..fence_len {
-        output.push(marker);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::prefix_lines;
-
-    fn prefixed(output: &str, start: usize) -> String {
-        let mut output = output.to_owned();
-        prefix_lines(&mut output, start, "> ", &mut String::new());
-        output
-    }
-
-    #[test]
-    fn lines_without_content_have_no_trailing_space() {
-        assert_eq!(prefixed("> ", 2), ">");
-        assert_eq!(prefixed("> \nfoo", 2), ">\n> foo");
-        assert_eq!(prefixed("> a\n\nb", 2), "> a\n>\n> b");
-        assert_eq!(prefixed("> \n", 2), ">\n>");
+        output.text.push(marker);
     }
 }
