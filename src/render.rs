@@ -57,7 +57,7 @@ impl Renderer {
     /// Renders a document. The output ends with a newline if it is not empty.
     pub(crate) fn document(
         &self,
-        blocks: &[Block],
+        blocks: &[Block<'_>],
         has_front_matter: bool,
         capacity_hint: usize,
     ) -> String {
@@ -79,13 +79,13 @@ impl Renderer {
         output
     }
 
-    fn blocks(&self, blocks: &[Block], context: Context) -> String {
+    fn blocks(&self, blocks: &[Block<'_>], context: Context) -> String {
         let mut output = String::new();
         self.blocks_into(blocks, context, &mut output);
         output
     }
 
-    fn blocks_into(&self, blocks: &[Block], context: Context, output: &mut String) {
+    fn blocks_into(&self, blocks: &[Block<'_>], context: Context, output: &mut String) {
         let mut previous: Option<&Block> = None;
         // The marker of the previous block, if that block is a list.
         let mut list_marker = None;
@@ -201,7 +201,7 @@ impl Renderer {
         }
     }
 
-    fn fragments<'a>(&self, content: &'a [Inline], in_table: bool) -> Vec<Fragment<'a>> {
+    fn fragments<'a>(&self, content: &'a [Inline<'a>], in_table: bool) -> Vec<Fragment<'a>> {
         let style = Style {
             emphasis: self.emphasis,
             keep_markers: self.keep_markers,
@@ -212,7 +212,7 @@ impl Renderer {
 
     fn paragraph_into(
         &self,
-        content: &[Inline],
+        content: &[Inline<'_>],
         indent: usize,
         at_line_start: bool,
         output: &mut String,
@@ -230,7 +230,7 @@ impl Renderer {
         );
     }
 
-    fn heading_into(&self, heading: &Heading, output: &mut String) {
+    fn heading_into(&self, heading: &Heading<'_>, output: &mut String) {
         let fragments = self.fragments(&heading.content, false);
         let mut text = String::new();
         let underline = if layout::single_line_into(&mut text, &fragments) {
@@ -277,7 +277,7 @@ impl Renderer {
     }
 
     /// Selects the marker character of a list. The result is not `avoid`.
-    fn list_marker(&self, list: &List, avoid: Option<char>) -> char {
+    fn list_marker(&self, list: &List<'_>, avoid: Option<char>) -> char {
         let candidates = match (&list.numbering, self.bullet) {
             (Some(_), _) => ['.', ')'],
             (None, Bullet::Dash) => ['-', '*'],
@@ -291,7 +291,7 @@ impl Renderer {
         }
     }
 
-    fn list_into(&self, list: &List, marker: char, context: Context, output: &mut String) {
+    fn list_into(&self, list: &List<'_>, marker: char, context: Context, output: &mut String) {
         let mut prefix = String::with_capacity(12);
         let mut first_prefix = String::new();
         let mut content = String::new();
@@ -365,7 +365,7 @@ impl Renderer {
 
     fn definition_list_into(
         &self,
-        parts: &[DefinitionPart],
+        parts: &[DefinitionPart<'_>],
         context: Context,
         output: &mut String,
     ) {
@@ -404,7 +404,7 @@ impl Renderer {
         }
     }
 
-    fn table_into(&self, table: &Table, output: &mut String) {
+    fn table_into(&self, table: &Table<'_>, output: &mut String) {
         let num_rows = table.rows.len();
         let total_cells: usize = table
             .rows
@@ -447,7 +447,7 @@ impl Renderer {
 }
 
 /// Returns true if there must be a blank line between two adjacent blocks.
-fn needs_blank_line(previous: &Block, next: &Block) -> bool {
+fn needs_blank_line(previous: &Block<'_>, next: &Block<'_>) -> bool {
     use BlockKind::{Footnote, Html, Ignored, LinkDefinition, Paragraph};
     match (&previous.kind, &next.kind) {
         // Authors use these without blank lines, so keep the input as it is.

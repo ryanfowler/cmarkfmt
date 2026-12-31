@@ -4,6 +4,7 @@
 //! of escapes and entities, and table cells without a column. This module gets
 //! that information from the input text.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -21,23 +22,33 @@ const MAX_DEPTH: usize = 100;
 const PREFIX: [char; 3] = [' ', '\t', '>'];
 
 /// Parses text in which all line endings are `\n`.
-pub(crate) fn parse(text: &str, syntax: Syntax) -> Result<Vec<Block>, Error> {
+///
+/// When `need_values` is false, `Inline::Text.value` is left empty (only
+/// verification reads it).
+pub(crate) fn parse<'a>(
+    text: &'a str,
+    syntax: Syntax,
+    need_values: bool,
+) -> Result<Vec<Block<'a>>, Error> {
     let parser = Parser::new_ext(text, options(syntax));
     let definitions = parser
         .reference_definitions()
         .iter()
         .map(|(label, definition)| {
-            let block = link_definition(label, &definition.dest, definition.title.as_deref());
+            let block = link_definition_owned(label, &definition.dest, definition.title.as_deref());
             (definition.span.start, (definition.span.end, block))
         })
         .collect();
-    let nodes = nodes(parser)?;
+    let events = flat_events(parser)?;
+    let total = events.len();
     let mut builder = Builder {
         text,
+        events,
         definitions,
         column: 0,
+        need_values,
     };
-    let mut blocks = builder.blocks(&nodes, 0..text.len());
+    let mut blocks = builder.blocks(0..total, 0..text.len());
     // All definitions should be in the tree now. If the position of one is
     // unexpected, keep it at the end of the document.
     blocks.extend(builder.definitions.into_values().map(|(_, kind)| Block {
@@ -67,72 +78,116 @@ fn options(syntax: Syntax) -> Options {
     }
 }
 
-/// A parser event with the events that it contains.
-struct Node<'a> {
+/// A parser event stored in a flat pre-order array.
+///
+/// For `Event::Start(_)`, its children occupy `(index + 1)..end` and its next
+/// sibling starts at `end`. For leaf events, `end == index + 1`.
+struct FlatEvent<'a> {
     event: Event<'a>,
     range: Range<usize>,
-    children: Vec<Node<'a>>,
+    end: usize,
 }
 
-fn nodes(parser: Parser<'_>) -> Result<Vec<Node<'_>>, Error> {
-    let mut open: Vec<Node> = Vec::new();
-    let mut roots = Vec::new();
+fn flat_events(parser: Parser<'_>) -> Result<Vec<FlatEvent<'_>>, Error> {
+    let mut open: Vec<usize> = Vec::new();
+    let mut events = Vec::new();
     for (event, range) in parser.into_offset_iter() {
-        let node = match event {
+        match event {
             Event::Start(_) => {
                 if open.len() == MAX_DEPTH {
                     return Err(Error::NestingTooDeep { limit: MAX_DEPTH });
                 }
-                open.push(Node {
+                open.push(events.len());
+                events.push(FlatEvent {
                     event,
                     range,
-                    children: Vec::new(),
+                    end: 0,
                 });
-                continue;
             }
-            Event::End(_) => open.pop().expect("parser events are balanced"),
-            _ => Node {
-                event,
-                range,
-                children: Vec::new(),
-            },
-        };
-        match open.last_mut() {
-            Some(parent) => parent.children.push(node),
-            None => roots.push(node),
+            Event::End(_) => {
+                let start_idx = open.pop().expect("parser events are balanced");
+                events[start_idx].end = events.len();
+            }
+            _ => {
+                let next = events.len() + 1;
+                events.push(FlatEvent {
+                    event,
+                    range,
+                    end: next,
+                });
+            }
         }
     }
-    Ok(roots)
+    Ok(events)
 }
 
 struct Builder<'a> {
     text: &'a str,
+    events: Vec<FlatEvent<'a>>,
     /// Link reference definitions that are not in the tree yet. The key is the
     /// start position. The value holds the end position.
-    definitions: BTreeMap<usize, (usize, BlockKind)>,
+    definitions: BTreeMap<usize, (usize, BlockKind<'a>)>,
     /// The column at which the current block starts.
     column: usize,
+    /// True if `Inline::Text.value` must be populated.
+    need_values: bool,
 }
 
-impl Builder<'_> {
-    /// Converts the nodes of a block container. `range` is its content.
-    fn blocks(&mut self, nodes: &[Node], range: Range<usize>) -> Vec<Block> {
+impl<'a> Builder<'a> {
+    /// Returns the index of the last direct child in `children`, if any.
+    fn last_child(&self, children: Range<usize>) -> Option<usize> {
+        let mut idx = children.start;
+        let mut last = None;
+        while idx < children.end {
+            last = Some(idx);
+            idx = self.events[idx].end;
+        }
+        last
+    }
+
+    /// Converts the direct children in `children` of a block container.
+    /// `range` is its byte range in `self.text`.
+    fn blocks(&mut self, children: Range<usize>, range: Range<usize>) -> Vec<Block<'a>> {
         let mut blocks = Vec::new();
         let mut position = range.start;
-        let mut rest = nodes;
-        self.column = self.column_of(nodes.first().map_or(position, |node| node.range.start));
-        while let Some(first) = rest.first() {
-            // The text of a tight list item is not in a paragraph node.
-            let len = rest.iter().take_while(|node| is_inline(node)).count();
-            let (group, tail) = rest.split_at(len.max(1));
-            rest = tail;
+        let mut idx = children.start;
+        let first_pos = if idx < children.end {
+            self.events[idx].range.start
+        } else {
+            position
+        };
+        self.column = self.column_of(first_pos);
+        while idx < children.end {
+            let first_idx = idx;
+            let first_start = self.events[first_idx].range.start;
+            let first_source_start = self.source_start(first_idx);
 
-            self.definitions_in(position..self.source_start(first), &mut blocks);
-            position = position.max(self.source_end(&group[group.len() - 1]));
-            self.column = self.column_of(first.range.start);
+            // The text of a tight list item is not in a paragraph node.
+            let mut inline_end = first_idx;
+            let mut last_inline_idx = first_idx;
+            while inline_end < children.end && is_inline(&self.events[inline_end].event) {
+                last_inline_idx = inline_end;
+                inline_end = self.events[inline_end].end;
+            }
+            let has_inlines = inline_end > first_idx;
+            let next_idx = if has_inlines {
+                inline_end
+            } else {
+                self.events[first_idx].end
+            };
+            let group_last_idx = if has_inlines {
+                last_inline_idx
+            } else {
+                first_idx
+            };
+
+            self.definitions_in(position..first_source_start, &mut blocks);
+            position = position.max(self.source_end(group_last_idx));
+            self.column = self.column_of(first_start);
             let mut after = Vec::new();
-            let kind = if len > 0 {
-                let content = self.inlines(group);
+            let kind = if has_inlines {
+                let content = self.inlines(first_idx..inline_end);
+                idx = next_idx;
                 if content.is_empty() {
                     continue;
                 }
@@ -141,20 +196,31 @@ impl Builder<'_> {
                     tight: true,
                 }
             } else {
-                if let Event::Start(Tag::List(_)) = first.event {
+                if matches!(self.events[first_idx].event, Event::Start(Tag::List(_))) {
                     // The parser can put a definition after a list, or between
                     // two of its items, in the range of the list.
-                    let items = &first.children;
-                    for (item, next) in items.iter().zip(items.iter().skip(1)) {
-                        self.definitions_in(item.range.end..next.range.start, &mut after);
+                    let list_end = self.events[first_idx].end;
+                    let mut item_idx = first_idx + 1;
+                    let mut prev_end: Option<usize> = None;
+                    while item_idx < list_end {
+                        let item_range = self.events[item_idx].range.clone();
+                        if let Some(prev) = prev_end {
+                            self.definitions_in(prev..item_range.start, &mut after);
+                        }
+                        prev_end = Some(item_range.end);
+                        item_idx = self.events[item_idx].end;
                     }
-                    position = items.last().map_or(position, |item| item.range.end);
+                    if let Some(last_end) = prev_end {
+                        position = last_end;
+                    }
                 }
-                self.block(first)
+                let kind = self.block(first_idx);
+                idx = next_idx;
+                kind
             };
             blocks.push(Block {
                 kind,
-                blank_before: self.is_after_blank_line(first.range.start),
+                blank_before: self.is_after_blank_line(first_start),
             });
             blocks.append(&mut after);
         }
@@ -162,10 +228,10 @@ impl Builder<'_> {
         blocks
     }
 
-    fn block(&mut self, node: &Node) -> BlockKind {
-        let Range { start, end } = node.range;
-        let children = &node.children;
-        let Event::Start(tag) = &node.event else {
+    fn block(&mut self, node_idx: usize) -> BlockKind<'a> {
+        let Range { start, end } = self.events[node_idx].range;
+        let children = (node_idx + 1)..self.events[node_idx].end;
+        let Event::Start(tag) = &self.events[node_idx].event else {
             return BlockKind::Rule;
         };
         match tag {
@@ -175,7 +241,10 @@ impl Builder<'_> {
                 classes,
                 attrs,
             } => {
-                let content_end = children.last().map_or(start, |child| child.range.end);
+                let level = *level as usize;
+                let content_end = self
+                    .last_child(children.clone())
+                    .map_or(start, |child| self.events[child].range.end);
                 let tail = &self.text[content_end..end];
                 let attributes = tail
                     .find('{')
@@ -183,11 +252,12 @@ impl Builder<'_> {
                     .filter(|(open, close)| open < close)
                     .map(|(open, close)| collapse_whitespace(&tail[open..=close]))
                     // In rare cases, there is text after the attributes.
-                    .or_else(|| heading_attributes(id.as_deref(), classes, attrs));
+                    .or_else(|| heading_attributes(id.as_deref(), classes, attrs).map(Cow::Owned));
+                let closed = attributes.is_none() && tail.contains('#');
                 BlockKind::Heading(Heading {
-                    level: *level as usize,
+                    level,
                     content: self.inlines(children),
-                    closed: attributes.is_none() && tail.contains('#'),
+                    closed,
                     attributes,
                 })
             }
@@ -206,47 +276,72 @@ impl Builder<'_> {
                 let info = matches!(kind, CodeBlockKind::Fenced(_)).then(|| {
                     let line = self.text[start..end].lines().next().unwrap_or_default();
                     let fence = line.chars().next().unwrap_or('`');
-                    line.trim_start_matches(fence)
-                        .trim_matches([' ', '\t'])
-                        .to_owned()
+                    Cow::Borrowed(line.trim_start_matches(fence).trim_matches([' ', '\t']))
                 });
                 BlockKind::Code {
                     info,
-                    text: plain_text(children),
+                    text: self.plain_text(children),
                 }
             }
             Tag::HtmlBlock => {
-                BlockKind::Html(plain_text(children).trim_end_matches('\n').to_owned())
+                let html = self.plain_text(children);
+                let trimmed = match html {
+                    Cow::Borrowed(s) => Cow::Borrowed(s.trim_end_matches('\n')),
+                    Cow::Owned(mut s) => {
+                        let new_len = s.trim_end_matches('\n').len();
+                        s.truncate(new_len);
+                        Cow::Owned(s)
+                    }
+                };
+                BlockKind::Html(trimmed)
             }
-            Tag::List(first_number) => BlockKind::List(self.list(children, *first_number)),
+            Tag::List(first_number) => {
+                let first_number = *first_number;
+                BlockKind::List(self.list(children, first_number))
+            }
             Tag::FootnoteDefinition(label) => {
+                let label = cow_str(label);
                 let content = self.after(start..end, "]:");
                 BlockKind::Footnote {
-                    label: label.to_string(),
+                    label,
                     blocks: self.blocks(children, content..end),
                 }
             }
-            Tag::DefinitionList => BlockKind::DefinitionList(
-                children
-                    .iter()
-                    .map(|child| match child.event {
+            Tag::DefinitionList => {
+                let mut parts = Vec::new();
+                let mut child_idx = children.start;
+                while child_idx < children.end {
+                    let next_child = self.events[child_idx].end;
+                    let child_children = (child_idx + 1)..next_child;
+                    let part = match self.events[child_idx].event {
                         Event::Start(Tag::DefinitionListTitle) => {
-                            DefinitionPart::Term(self.inlines(&child.children))
+                            DefinitionPart::Term(self.inlines(child_children))
                         }
                         _ => {
-                            let content = self.after(child.range.clone(), ":");
+                            let child_range = self.events[child_idx].range.clone();
+                            let content = self.after(child_range.clone(), ":");
                             DefinitionPart::Definition {
-                                blocks: self.blocks(&child.children, content..child.range.end),
-                                blank_before: self.is_after_blank_line(child.range.start),
+                                blocks: self.blocks(child_children, content..child_range.end),
+                                blank_before: self.is_after_blank_line(child_range.start),
                             }
                         }
-                    })
-                    .collect(),
-            ),
-            Tag::Table(alignments) => BlockKind::Table(Table {
-                alignments: alignments.clone(),
-                rows: children.iter().map(|row| self.row(row)).collect(),
-            }),
+                    };
+                    parts.push(part);
+                    child_idx = next_child;
+                }
+                BlockKind::DefinitionList(parts)
+            }
+            Tag::Table(alignments) => {
+                let alignments = alignments.clone();
+                let mut rows = Vec::new();
+                let mut row_idx = children.start;
+                while row_idx < children.end {
+                    let next_row = self.events[row_idx].end;
+                    rows.push(self.row(row_idx));
+                    row_idx = next_row;
+                }
+                BlockKind::Table(Table { alignments, rows })
+            }
             _ => BlockKind::Paragraph {
                 content: self.inlines(children),
                 tight: false,
@@ -254,14 +349,26 @@ impl Builder<'_> {
         }
     }
 
-    fn list(&mut self, nodes: &[Node], first_number: Option<u64>) -> List {
-        let numbering = first_number.map(|start| Numbering {
-            start,
-            constant: nodes
-                .get(1)
-                .is_some_and(|item| self.item_number(item) == Some(start)),
+    fn list(&mut self, children: Range<usize>, first_number: Option<u64>) -> List<'a> {
+        let numbering = first_number.map(|start| {
+            let second_idx = if children.start < children.end {
+                let next = self.events[children.start].end;
+                (next < children.end).then_some(next)
+            } else {
+                None
+            };
+            Numbering {
+                start,
+                constant: second_idx.is_some_and(|item| self.item_number(item) == Some(start)),
+            }
         });
-        let items: Vec<Item> = nodes.iter().map(|node| self.item(node)).collect();
+        let mut items = Vec::new();
+        let mut item_idx = children.start;
+        while item_idx < children.end {
+            let next_item = self.events[item_idx].end;
+            items.push(self.item(item_idx));
+            item_idx = next_item;
+        }
 
         // The parser puts paragraphs in the items of a loose list only. If the
         // list has no text, the blank lines show if the list is loose.
@@ -275,10 +382,18 @@ impl Builder<'_> {
         let loose = match tight {
             Some(tight) => !tight,
             None => {
-                nodes
-                    .iter()
-                    .skip(1)
-                    .any(|node| self.is_after_blank_line(node.range.start))
+                let mut has_blank_between_items = false;
+                if children.start < children.end {
+                    let mut idx = self.events[children.start].end;
+                    while idx < children.end {
+                        if self.is_after_blank_line(self.events[idx].range.start) {
+                            has_blank_between_items = true;
+                            break;
+                        }
+                        idx = self.events[idx].end;
+                    }
+                }
+                has_blank_between_items
                     || items
                         .iter()
                         .any(|item| item.blocks.iter().skip(1).any(|block| block.blank_before))
@@ -291,8 +406,9 @@ impl Builder<'_> {
         }
     }
 
-    fn item(&mut self, node: &Node) -> Item {
-        let Range { start, end } = node.range;
+    fn item(&mut self, node_idx: usize) -> Item<'a> {
+        let Range { start, end } = self.events[node_idx].range;
+        let children = (node_idx + 1)..self.events[node_idx].end;
         let marker = self.text[start..end]
             .trim_start_matches(is_prefix)
             .trim_start_matches(|c: char| c.is_ascii_digit());
@@ -301,60 +417,80 @@ impl Builder<'_> {
 
         // The checkbox can be in the first paragraph of the item. A checkbox in a
         // nested list is not a part of this item.
-        let checkbox = std::iter::successors(node.children.first(), |node| {
-            let is_list = matches!(node.event, Event::Start(Tag::List(_)));
-            node.children.first().filter(|_| !is_list)
-        })
-        .find_map(|node| match node.event {
-            Event::TaskListMarker(checked) => Some((checked, node.range.end)),
-            _ => None,
-        });
-        if let Some((_, end)) = checkbox {
-            content = end;
+        let mut checkbox = None;
+        let mut cur = (children.start < children.end).then_some(children.start);
+        while let Some(cur_idx) = cur {
+            if let Event::TaskListMarker(checked) = self.events[cur_idx].event {
+                checkbox = Some((checked, self.events[cur_idx].range.end));
+                break;
+            }
+            if matches!(self.events[cur_idx].event, Event::Start(Tag::List(_))) {
+                break;
+            }
+            let first_child = cur_idx + 1;
+            cur = (first_child < self.events[cur_idx].end).then_some(first_child);
+        }
+        if let Some((_, cb_end)) = checkbox {
+            content = cb_end;
         }
         Item {
             checked: checkbox.map(|(checked, _)| checked),
-            blocks: self.blocks(&node.children, content..end),
+            blocks: self.blocks(children, content..end),
         }
     }
 
-    fn item_number(&self, node: &Node) -> Option<u64> {
-        let text = self.text[node.range.clone()].trim_start_matches(is_prefix);
+    fn item_number(&self, node_idx: usize) -> Option<u64> {
+        let text = self.text[self.events[node_idx].range.clone()].trim_start_matches(is_prefix);
         let len = text.bytes().take_while(u8::is_ascii_digit).count();
         text[..len].parse().ok()
     }
 
-    fn row(&self, node: &Node) -> Row {
-        let end = node.range.end;
-        let cells_end = node
-            .children
-            .last()
-            .map_or(end, |cell| cell.range.end.min(end));
-        let extra = self.text[cells_end..end].trim();
-        let extra = extra.strip_prefix('|').unwrap_or_default();
-        let mut extra = split_cells(extra);
-        if extra.last().is_some_and(String::is_empty) {
-            extra.pop();
+    fn row(&self, node_idx: usize) -> Row<'a> {
+        let end = self.events[node_idx].range.end;
+        let children = (node_idx + 1)..self.events[node_idx].end;
+        let cells_end = self
+            .last_child(children.clone())
+            .map_or(end, |cell| self.events[cell].range.end.min(end));
+        let extra_str = self.text[cells_end..end].trim();
+        let extra = match extra_str.strip_prefix('|') {
+            Some(extra_str) => {
+                let mut extra = split_cells(extra_str);
+                if extra.last().is_some_and(|cell| cell.is_empty()) {
+                    extra.pop();
+                }
+                extra
+            }
+            None => Vec::new(),
+        };
+        let mut cells = Vec::new();
+        let mut cell_idx = children.start;
+        while cell_idx < children.end {
+            let next_cell = self.events[cell_idx].end;
+            cells.push(self.inlines((cell_idx + 1)..next_cell));
+            cell_idx = next_cell;
         }
-        Row {
-            cells: node
-                .children
-                .iter()
-                .map(|cell| self.inlines(&cell.children))
-                .collect(),
-            extra,
-        }
+        Row { cells, extra }
     }
 
-    fn inlines(&self, nodes: &[Node]) -> Vec<Inline> {
+    fn inlines(&self, children: Range<usize>) -> Vec<Inline<'a>> {
         let mut inlines = Vec::new();
-        let mut previous_end = nodes.first().map_or(0, |node| node.range.start);
-        for (index, node) in nodes.iter().enumerate() {
-            let Range { start, end } = node.range;
-            let inline = match &node.event {
+        let mut idx = children.start;
+        let mut is_first = true;
+        let mut previous_end = if idx < children.end {
+            self.events[idx].range.start
+        } else {
+            0
+        };
+        // Byte range in `self.text` of the last `Inline::Text.source` when borrowed.
+        let mut last_borrowed_range: Option<Range<usize>> = None;
+
+        while idx < children.end {
+            let next_idx = self.events[idx].end;
+            let Range { start, end } = self.events[idx].range;
+            let inline = match &self.events[idx].event {
                 Event::Text(value) => {
-                    let start = if index == 0 || previous_end < start {
-                        self.source_start(node)
+                    let start = if is_first || previous_end < start {
+                        self.source_start(idx)
                     } else {
                         start
                     };
@@ -364,51 +500,95 @@ impl Builder<'_> {
                         value: last_value,
                     }) = inlines.last_mut()
                     {
-                        last_source.push_str(source);
-                        last_value.push_str(value);
+                        if let Some(prev_range) = &mut last_borrowed_range
+                            && prev_range.end == start
+                        {
+                            prev_range.end = end;
+                            *last_source = Cow::Borrowed(&self.text[prev_range.clone()]);
+                        } else {
+                            last_borrowed_range = None;
+                            last_source.to_mut().push_str(source);
+                        }
+                        if self.need_values {
+                            last_value.to_mut().push_str(value);
+                        }
                         previous_end = end;
+                        is_first = false;
+                        idx = next_idx;
                         continue;
                     }
+                    last_borrowed_range = Some(start..end);
                     Inline::Text {
-                        source: source.to_owned(),
-                        value: value.to_string(),
+                        source: Cow::Borrowed(source),
+                        value: if self.need_values {
+                            cow_str(value)
+                        } else {
+                            Cow::Borrowed("")
+                        },
                     }
                 }
                 Event::Code(text) => {
+                    last_borrowed_range = None;
                     let source = &self.text[start..end];
                     Inline::Code {
-                        text: text.to_string(),
+                        text: cow_str(text),
                         fence_len: source.len() - source.trim_start_matches('`').len(),
                     }
                 }
-                Event::InlineMath(text) => Inline::Math {
-                    display: false,
-                    text: self.multiline(node, text, "$"),
-                },
-                Event::DisplayMath(text) => Inline::Math {
-                    display: true,
-                    text: self.multiline(node, text, "$$"),
-                },
-                Event::Html(html) | Event::InlineHtml(html) => {
-                    Inline::Html(self.multiline(node, html, ""))
+                Event::InlineMath(text) => {
+                    last_borrowed_range = None;
+                    Inline::Math {
+                        display: false,
+                        text: self.multiline(idx, text, "$"),
+                    }
                 }
-                Event::FootnoteReference(label) => Inline::FootnoteReference(label.to_string()),
-                Event::SoftBreak => Inline::SoftBreak,
-                Event::HardBreak => Inline::HardBreak {
-                    after_space: self.text[start..].starts_with(' '),
-                },
-                Event::Start(tag) => self.inline_container(tag, node),
-                Event::End(_) | Event::Rule | Event::TaskListMarker(_) => continue,
+                Event::DisplayMath(text) => {
+                    last_borrowed_range = None;
+                    Inline::Math {
+                        display: true,
+                        text: self.multiline(idx, text, "$$"),
+                    }
+                }
+                Event::Html(html) | Event::InlineHtml(html) => {
+                    last_borrowed_range = None;
+                    Inline::Html(self.multiline(idx, html, ""))
+                }
+                Event::FootnoteReference(label) => {
+                    last_borrowed_range = None;
+                    Inline::FootnoteReference(cow_str(label))
+                }
+                Event::SoftBreak => {
+                    last_borrowed_range = None;
+                    Inline::SoftBreak
+                }
+                Event::HardBreak => {
+                    last_borrowed_range = None;
+                    Inline::HardBreak {
+                        after_space: self.text[start..].starts_with(' '),
+                    }
+                }
+                Event::Start(tag) => {
+                    last_borrowed_range = None;
+                    self.inline_container(tag, idx)
+                }
+                Event::End(_) | Event::Rule | Event::TaskListMarker(_) => {
+                    is_first = false;
+                    idx = next_idx;
+                    continue;
+                }
             };
             previous_end = end;
+            is_first = false;
             inlines.push(inline);
+            idx = next_idx;
         }
         inlines
     }
 
-    fn inline_container(&self, tag: &Tag, node: &Node) -> Inline {
-        let source = &self.text[node.range.clone()];
-        let content = self.inlines(&node.children);
+    fn inline_container(&self, tag: &Tag<'a>, node_idx: usize) -> Inline<'a> {
+        let source = &self.text[self.events[node_idx].range.clone()];
+        let children = (node_idx + 1)..self.events[node_idx].end;
+        let content = self.inlines(children);
         let (kind, max_delimiter) = match tag {
             Tag::Link {
                 link_type,
@@ -422,22 +602,22 @@ impl Builder<'_> {
                 title,
                 id,
             } => {
-                let mut source = self.multiline(node, source, "");
-                let mut dest = dest_url.to_string();
+                let mut source_cow = self.multiline_str(node_idx, source, "");
+                let mut dest = cow_str(dest_url);
                 // The parser puts the line breaks of a wikilink, and the
                 // indentation after them, in the destination.
                 let is_wikilink = matches!(link_type, LinkType::WikiLink { .. });
-                if is_wikilink && source.contains('\n') {
-                    source = collapse_whitespace(&source);
-                    dest = collapse_whitespace(&dest);
+                if is_wikilink && source_cow.contains('\n') {
+                    source_cow = Cow::Owned(collapse_whitespace(&source_cow).into_owned());
+                    dest = Cow::Owned(collapse_whitespace(&dest).into_owned());
                 }
                 return Inline::Link(Link {
                     image: matches!(tag, Tag::Image { .. }),
                     kind: *link_type,
                     dest,
-                    title: title.to_string(),
-                    label: collapse_whitespace(id),
-                    source,
+                    title: cow_str(title),
+                    label: collapse_whitespace_cow(id),
+                    source: source_cow,
                     content,
                 });
             }
@@ -447,14 +627,20 @@ impl Builder<'_> {
             Tag::Subscript => (SpanKind::Subscript, 1),
             _ => (SpanKind::Emphasis, 1),
         };
-        let first = source.chars().next();
+        let delim_len = match source.chars().next() {
+            Some(first) => {
+                let count = source
+                    .chars()
+                    .take(max_delimiter)
+                    .take_while(|&c| c == first)
+                    .count();
+                count * first.len_utf8()
+            }
+            None => 0,
+        };
         Inline::Span {
             kind,
-            delimiter: source
-                .chars()
-                .take(max_delimiter)
-                .take_while(|&c| Some(c) == first)
-                .collect(),
+            delimiter: &source[..delim_len],
             content,
         }
     }
@@ -463,25 +649,40 @@ impl Builder<'_> {
     ///
     /// `value` is the text from the parser. It can contain that indentation if
     /// it has more than one line.
-    fn multiline(&self, node: &Node, value: &str, delimiter: &str) -> String {
-        let source = &self.text[node.range.clone()];
+    fn multiline(&self, node_idx: usize, value: &CowStr<'a>, delimiter: &str) -> Cow<'a, str> {
+        let source = &self.text[self.events[node_idx].range.clone()];
         if !source.contains('\n') {
-            return value.to_owned();
+            return cow_str(value);
         }
+        Cow::Owned(self.strip_multiline_indent(source, delimiter))
+    }
+
+    fn multiline_str(&self, node_idx: usize, value: &'a str, delimiter: &str) -> Cow<'a, str> {
+        let source = &self.text[self.events[node_idx].range.clone()];
+        if !source.contains('\n') {
+            return Cow::Borrowed(value);
+        }
+        Cow::Owned(self.strip_multiline_indent(source, delimiter))
+    }
+
+    fn strip_multiline_indent(&self, source: &str, delimiter: &str) -> String {
         let source = source.strip_prefix(delimiter).unwrap_or(source);
         let source = source.strip_suffix(delimiter).unwrap_or(source);
-        let lines = source.split('\n').enumerate().map(|(index, line)| {
+        let mut output = String::with_capacity(source.len());
+        for (index, line) in source.split('\n').enumerate() {
             if index == 0 {
-                return line;
+                output.push_str(line);
+                continue;
             }
+            output.push('\n');
             let prefix = line
                 .bytes()
                 .take(self.column)
-                .take_while(|&byte| PREFIX.contains(&char::from(byte)))
+                .take_while(|&byte| matches!(byte, b' ' | b'\t' | b'>'))
                 .count();
-            &line[prefix..]
-        });
-        lines.collect::<Vec<_>>().join("\n")
+            output.push_str(&line[prefix..]);
+        }
+        output
     }
 
     /// Returns the indentation of the lines after the first line of a block.
@@ -504,7 +705,8 @@ impl Builder<'_> {
     ///
     /// The range of an escaped character excludes the backslash. The caller
     /// must make sure that the previous character is not in another node.
-    fn source_start(&self, node: &Node) -> usize {
+    fn source_start(&self, node_idx: usize) -> usize {
+        let node = &self.events[node_idx];
         let start = node.range.start;
         let is_text = matches!(node.event, Event::Text(_));
         if is_text && self.text[..start].ends_with('\\') {
@@ -517,7 +719,8 @@ impl Builder<'_> {
     /// Returns the end of a node, which includes the `[]` of a collapsed link.
     ///
     /// The range of a collapsed link excludes these characters.
-    fn source_end(&self, node: &Node) -> usize {
+    fn source_end(&self, node_idx: usize) -> usize {
+        let node = &self.events[node_idx];
         let end = node.range.end;
         let is_collapsed = matches!(
             node.event,
@@ -540,7 +743,7 @@ impl Builder<'_> {
 
     /// Adds the link reference definitions in `range`, which is a part of the
     /// text without nodes.
-    fn definitions_in(&mut self, range: Range<usize>, blocks: &mut Vec<Block>) {
+    fn definitions_in(&mut self, range: Range<usize>, blocks: &mut Vec<Block<'a>>) {
         let mut position = range.start;
         while position < range.end {
             let rest = &self.text[position..range.end];
@@ -561,7 +764,7 @@ impl Builder<'_> {
 
     /// Reads text that the parser ignores. This is usually a definition whose
     /// label is already defined.
-    fn ignored_text(&self, range: Range<usize>) -> (usize, BlockKind) {
+    fn ignored_text(&self, range: Range<usize>) -> (usize, BlockKind<'a>) {
         let mut text = String::new();
         let mut end = range.start;
         for line in self.text[range].split_inclusive('\n') {
@@ -581,9 +784,9 @@ impl Builder<'_> {
                 if text[..definition.span.start].trim().is_empty()
                     && text[definition.span.end..].trim().is_empty() =>
             {
-                link_definition(label, &definition.dest, definition.title.as_deref())
+                link_definition_owned(label, &definition.dest, definition.title.as_deref())
             }
-            _ => BlockKind::Ignored(text.trim_end().to_owned()),
+            _ => BlockKind::Ignored(Cow::Owned(text.trim_end().to_owned())),
         };
         (end, kind)
     }
@@ -604,6 +807,42 @@ impl Builder<'_> {
         let previous = &before[before.rfind('\n').map_or(0, |index| index + 1)..];
         previous.trim_start_matches(PREFIX).is_empty()
     }
+
+    /// Joins the content of a code block or an HTML block.
+    fn plain_text(&self, children: Range<usize>) -> Cow<'a, str> {
+        let slice = &self.events[children];
+        let is_html = |node: &FlatEvent<'_>| matches!(node.event, Event::Html(_));
+        let html_block = slice.iter().any(is_html);
+        let mut iter = slice
+            .iter()
+            // A text node in an HTML block is the indentation before the block.
+            .skip_while(|node| html_block && !is_html(node))
+            .filter_map(|node| match &node.event {
+                Event::Text(text) | Event::Html(text) => Some(text),
+                _ => None,
+            });
+        let Some(first) = iter.next() else {
+            return Cow::Borrowed("");
+        };
+        let Some(second) = iter.next() else {
+            return cow_str(first);
+        };
+        let mut output = String::with_capacity(first.len() + second.len());
+        output.push_str(first);
+        output.push_str(second);
+        for text in iter {
+            output.push_str(text);
+        }
+        Cow::Owned(output)
+    }
+}
+
+fn cow_str<'a>(s: &CowStr<'a>) -> Cow<'a, str> {
+    match s {
+        CowStr::Borrowed(s) => Cow::Borrowed(s),
+        CowStr::Boxed(s) => Cow::Owned(s.as_ref().to_owned()),
+        CowStr::Inlined(s) => Cow::Owned(s.as_ref().to_owned()),
+    }
 }
 
 /// Returns true for a character that can occur between two blocks.
@@ -611,8 +850,8 @@ fn is_prefix(c: char) -> bool {
     c == '\n' || PREFIX.contains(&c)
 }
 
-fn is_inline(node: &Node) -> bool {
-    match &node.event {
+fn is_inline(event: &Event<'_>) -> bool {
+    match event {
         Event::Start(tag) => matches!(
             tag,
             Tag::Emphasis
@@ -628,26 +867,11 @@ fn is_inline(node: &Node) -> bool {
     }
 }
 
-/// Joins the content of a code block or an HTML block.
-fn plain_text(nodes: &[Node]) -> String {
-    let is_html = |node: &Node| matches!(node.event, Event::Html(_));
-    let html_block = nodes.iter().any(is_html);
-    nodes
-        .iter()
-        // A text node in an HTML block is the indentation before the block.
-        .skip_while(|node| html_block && !is_html(node))
-        .filter_map(|node| match &node.event {
-            Event::Text(text) | Event::Html(text) => Some(text.as_ref()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn link_definition(label: &str, dest: &str, title: Option<&str>) -> BlockKind {
+fn link_definition_owned(label: &str, dest: &str, title: Option<&str>) -> BlockKind<'static> {
     BlockKind::LinkDefinition {
-        label: collapse_whitespace(label),
-        dest: dest.to_owned(),
-        title: title.unwrap_or_default().to_owned(),
+        label: Cow::Owned(collapse_whitespace(label).into_owned()),
+        dest: Cow::Owned(dest.to_owned()),
+        title: Cow::Owned(title.unwrap_or_default().to_owned()),
     }
 }
 
@@ -677,21 +901,71 @@ fn alert_label(kind: BlockQuoteKind) -> &'static str {
 }
 
 /// Splits text at each `|` that has no backslash before it.
-fn split_cells(text: &str) -> Vec<String> {
-    let mut cells = vec![String::new()];
-    let mut previous = None;
-    for c in text.chars() {
-        if c == '|' && previous != Some('\\') {
-            cells.push(String::new());
-        } else if let Some(cell) = cells.last_mut() {
-            cell.push(c);
+fn split_cells(text: &str) -> Vec<Cow<'_, str>> {
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut prev_backslash = false;
+    while i < bytes.len() {
+        if bytes[i] == b'|' && !prev_backslash {
+            cells.push(collapse_whitespace(&text[start..i]));
+            start = i + 1;
+            prev_backslash = false;
+        } else {
+            prev_backslash = bytes[i] == b'\\';
         }
-        previous = Some(c);
+        i += 1;
     }
-    cells.iter().map(|cell| collapse_whitespace(cell)).collect()
+    cells.push(collapse_whitespace(&text[start..]));
+    cells
+}
+
+/// Returns true if `text` already has collapsed ASCII whitespace (no leading or
+/// trailing whitespace, no non-space ASCII whitespace, and no consecutive spaces).
+fn is_whitespace_collapsed(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes[0].is_ascii_whitespace() || bytes[bytes.len() - 1].is_ascii_whitespace() {
+        return false;
+    }
+    let mut prev_space = false;
+    for &b in bytes {
+        if b == b' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if b.is_ascii_whitespace() {
+            return false;
+        } else {
+            prev_space = false;
+        }
+    }
+    true
 }
 
 /// Replaces each run of ASCII whitespace with one space and trims the ends.
-fn collapse_whitespace(text: &str) -> String {
-    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+fn collapse_whitespace(text: &str) -> Cow<'_, str> {
+    if is_whitespace_collapsed(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut output = String::with_capacity(text.len());
+    for (index, part) in text.split_ascii_whitespace().enumerate() {
+        if index > 0 {
+            output.push(' ');
+        }
+        output.push_str(part);
+    }
+    Cow::Owned(output)
+}
+
+fn collapse_whitespace_cow<'a>(text: &CowStr<'a>) -> Cow<'a, str> {
+    match text {
+        CowStr::Borrowed(s) => collapse_whitespace(s),
+        CowStr::Boxed(s) => Cow::Owned(collapse_whitespace(s).into_owned()),
+        CowStr::Inlined(s) => Cow::Owned(collapse_whitespace(s).into_owned()),
+    }
 }

@@ -249,19 +249,19 @@ impl Formatter {
     /// Formats a Markdown document.
     pub fn format(&self, input: &str) -> Result<String, Error> {
         let document = Document::new(input, self.syntax);
-        let mut blocks = parse::parse(&document.body, self.syntax)?;
+        let mut blocks = parse::parse(&document.body, self.syntax, self.verify)?;
         if let Some(format) = &self.code_formatter {
             tree::format_code(&mut blocks, &**format);
         }
         let output = if self.verify {
-            self.render_verified(&document, blocks)?
+            self.render_verified(&document, &blocks)?
         } else {
             self.render(&document, &blocks, false)
         };
         Ok(document.finish(output, self.line_ending))
     }
 
-    fn render(&self, document: &Document, blocks: &[Block], keep_markers: bool) -> String {
+    fn render(&self, document: &Document<'_>, blocks: &[Block<'_>], keep_markers: bool) -> String {
         let renderer = Renderer {
             syntax: self.syntax,
             wrap: self.wrap,
@@ -279,45 +279,46 @@ impl Formatter {
     /// Renders `blocks` until the output has the same meaning and is stable.
     fn render_verified(
         &self,
-        document: &Document,
-        mut blocks: Vec<Block>,
+        document: &Document<'_>,
+        blocks: &[Block<'_>],
     ) -> Result<String, Error> {
-        let meaning = semantics::tokens(&blocks, self.wrap);
-        let mut output = String::new();
+        let meaning = semantics::tokens(blocks, self.wrap);
         // The second pass is usually the last.
-        for _ in 0..MAX_PASSES {
-            match self.verified_pass(document, &blocks, &meaning, &output)? {
-                Some((next, next_blocks)) => (output, blocks) = (next, next_blocks),
-                None => return Ok(output),
-            }
-        }
-        Err(Error::Unstable)
+        self.render_verified_passes(document, blocks, &meaning, "", MAX_PASSES)
     }
 
-    /// Renders `blocks` and makes sure that the output has the same `meaning`.
-    ///
-    /// Returns the output and its document tree. Returns `None` if the output
-    /// is equal to `previous`.
-    fn verified_pass(
+    /// Renders `blocks` up to `remaining` passes until the output has the same
+    /// `meaning` and stops changing.
+    fn render_verified_passes(
         &self,
-        document: &Document,
-        blocks: &[Block],
+        document: &Document<'_>,
+        blocks: &[Block<'_>],
         meaning: &[Token],
         previous: &str,
-    ) -> Result<Option<(String, Vec<Block>)>, Error> {
+        remaining: usize,
+    ) -> Result<String, Error> {
+        if remaining == 0 {
+            return Err(Error::Unstable);
+        }
         // Normalized emphasis markers fail in some unusual combinations. The
         // markers of the input are always valid, so use them as a fallback.
         for keep_markers in [false, true] {
             let output = self.render(document, blocks, keep_markers);
             if output == previous {
-                return Ok(None);
+                return Ok(output);
             }
             let actual = Document::new(&output, self.syntax);
             if actual.front_matter == document.front_matter
-                && let Ok(blocks) = parse::parse(&actual.body, self.syntax)
-                && semantics::tokens(&blocks, self.wrap) == meaning
+                && let Ok(next_blocks) = parse::parse(&actual.body, self.syntax, true)
+                && semantics::tokens(&next_blocks, self.wrap) == meaning
             {
-                return Ok(Some((output, blocks)));
+                return self.render_verified_passes(
+                    document,
+                    &next_blocks,
+                    meaning,
+                    &output,
+                    remaining - 1,
+                );
             }
         }
         Err(Error::MeaningChanged)
