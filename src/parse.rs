@@ -72,15 +72,20 @@ fn options(syntax: Syntax) -> Options {
     }
 }
 
+type EventAndRange<'a> = (Event<'a>, Range<usize>);
+
 /// The events of a document in order. The caller can look at the next events
 /// before it takes them.
 ///
 /// If the nesting is too deep, the events end early. Thus, a caller must accept
 /// that the end of a node is not there.
+///
+/// An event is large, and most documents have many. Thus, these functions look
+/// at an event through a reference, and do not move it to a different type.
 struct Events<'a> {
     parser: OffsetIter<'a>,
-    /// Events that the parser has already returned.
-    lookahead: VecDeque<(Event<'a>, Range<usize>)>,
+    /// Events that the parser has already returned. This is usually empty.
+    lookahead: VecDeque<EventAndRange<'a>>,
     /// The number of nodes that the parser has opened and not closed.
     depth: usize,
     is_too_deep: bool,
@@ -96,30 +101,35 @@ impl<'a> Events<'a> {
         }
     }
 
-    fn read(&mut self) -> Option<(Event<'a>, Range<usize>)> {
+    #[inline]
+    fn read(&mut self) -> Option<EventAndRange<'a>> {
         if self.is_too_deep {
             return None;
         }
-        let next = self.parser.next()?;
-        match next.0 {
-            Event::Start(_) if self.depth == MAX_DEPTH => {
+        let next = self.parser.next();
+        match &next {
+            Some((Event::Start(_), _)) if self.depth == MAX_DEPTH => {
                 self.is_too_deep = true;
                 return None;
             }
-            Event::Start(_) => self.depth += 1,
-            Event::End(_) => self.depth -= 1,
+            Some((Event::Start(_), _)) => self.depth += 1,
+            Some((Event::End(_), _)) => self.depth -= 1,
             _ => {}
         }
-        Some(next)
+        next
     }
 
     /// Takes the next event.
-    fn next(&mut self) -> Option<(Event<'a>, Range<usize>)> {
-        self.lookahead.pop_front().or_else(|| self.read())
+    #[inline]
+    fn next(&mut self) -> Option<EventAndRange<'a>> {
+        if self.lookahead.is_empty() {
+            return self.read();
+        }
+        self.lookahead.pop_front()
     }
 
     /// Returns the event after `index` other events.
-    fn peek(&mut self, index: usize) -> Option<&(Event<'a>, Range<usize>)> {
+    fn peek(&mut self, index: usize) -> Option<&EventAndRange<'a>> {
         while self.lookahead.len() <= index {
             let next = self.read()?;
             self.lookahead.push_back(next);
@@ -128,20 +138,28 @@ impl<'a> Events<'a> {
     }
 
     /// Takes the next event if it is inline content in the current node.
-    fn next_inline(&mut self) -> Option<(Event<'a>, Range<usize>)> {
-        let next = self.next()?;
-        if is_inline(&next.0) {
-            return Some(next);
+    #[inline]
+    fn next_inline(&mut self) -> Option<EventAndRange<'a>> {
+        let next = self.next();
+        match &next {
+            Some((event, _)) if !is_inline(event) => {}
+            _ => return next,
         }
-        self.lookahead.push_front(next);
+        if let Some(next) = next {
+            self.lookahead.push_front(next);
+        }
         None
     }
 
     /// Takes the next event if it is in the current node. If it is not, takes
     /// the end of the node.
-    fn next_child(&mut self) -> Option<(Event<'a>, Range<usize>)> {
-        self.next()
-            .filter(|(event, _)| !matches!(event, Event::End(_)))
+    #[inline]
+    fn next_child(&mut self) -> Option<EventAndRange<'a>> {
+        let next = self.next();
+        match &next {
+            Some((Event::End(_), _)) => None,
+            _ => next,
+        }
     }
 }
 
@@ -224,30 +242,26 @@ impl<'a> Builder<'a> {
     fn blocks(&mut self, range: Range<usize>) {
         let outer_position = std::mem::replace(&mut self.position, range.start);
         while self.next_block() {}
-        self.events.next();
         self.definitions_in(self.position..range.end);
         self.position = outer_position;
     }
 
     /// Converts the next child of a block container and the definitions around
-    /// it. Returns false if there are no more children.
+    /// it. If there are no more children, takes the end of the container and
+    /// returns false.
     fn next_block(&mut self) -> bool {
-        let Some((event, range)) = self.events.peek(0) else {
+        let Some((event, range)) = self.events.next_child() else {
             return false;
         };
-        if matches!(event, Event::End(_)) {
-            return false;
-        }
-        let has_inlines = is_inline(event);
         let is_text = matches!(event, Event::Text(_));
         let start = range.start;
         let source_start = self.source_start(is_text, start);
         self.definitions_in(self.position..source_start);
         self.column = self.column_of(start);
         let blank_before = self.is_after_blank_line(start);
-        if has_inlines {
+        if is_inline(&event) {
             // The text of a tight list item is not in a paragraph node.
-            let (content, end) = self.inlines(start);
+            let (content, end) = self.inlines((event, range));
             self.position = self.position.max(end);
             if content.start < content.end {
                 let tight = true;
@@ -255,9 +269,6 @@ impl<'a> Builder<'a> {
             }
             return true;
         }
-        let Some((event, range)) = self.events.next() else {
-            return false;
-        };
         self.position = self.position.max(range.end);
         match event {
             Event::Start(Tag::List(first_number)) => self.list(first_number, blank_before),
@@ -420,17 +431,22 @@ impl<'a> Builder<'a> {
     /// Converts a list item. Returns the index of the block.
     fn item(&mut self, range: Range<usize>) -> usize {
         let Range { start, end } = range;
-        let checkbox = self.checkbox();
-        let content = match checkbox {
-            Some((_, end)) => end,
-            None => {
-                let marker = self.text[start..end]
-                    .trim_start_matches(is_prefix)
-                    .trim_start_matches(|c: char| c.is_ascii_digit());
-                // The rest of the marker is one ASCII character.
-                (end - marker.len() + 1).min(end)
-            }
+        let marker = self.text[start..end]
+            .trim_start_matches(is_prefix)
+            .trim_start_matches(|c: char| c.is_ascii_digit());
+        // The rest of the marker is one ASCII character.
+        let mut content = (end - marker.len() + 1).min(end);
+        let can_have_checkbox = self.text[content..end]
+            .trim_start_matches(is_prefix)
+            .starts_with('[');
+        let checkbox = if can_have_checkbox {
+            self.checkbox()
+        } else {
+            None
         };
+        if let Some((_, end)) = checkbox {
+            content = end;
+        }
         let checked = checkbox.map(|(checked, _)| checked);
         let item = self.push(BlockKind::Item { checked }, false);
         self.blocks(content..end);
@@ -483,18 +499,19 @@ impl<'a> Builder<'a> {
     /// returns the end of the last child, or `start` if there are no children.
     fn children(&mut self, start: usize) -> (Content, usize) {
         let first = self.tree.inlines.len();
-        let end = self.inline_siblings(start);
+        let end = self.inline_siblings(None, start);
         self.events.next();
         (self.content_from(first), end)
     }
 
-    /// Converts the next inline events, up to a block or the end of the current
-    /// node. Also returns the end of the last one in the input, which includes
-    /// the `[]` of a collapsed link.
-    fn inlines(&mut self, start: usize) -> (Content, usize) {
-        let first = self.tree.inlines.len();
-        let end = self.inline_siblings(start);
-        let content = self.content_from(first);
+    /// Converts `first` and the next inline events, up to a block or the end of
+    /// the current node. Also returns the end of the last one in the input, which
+    /// includes the `[]` of a collapsed link.
+    fn inlines(&mut self, first: EventAndRange<'a>) -> (Content, usize) {
+        let first_index = self.tree.inlines.len();
+        let start = first.1.start;
+        let end = self.inline_siblings(Some(first), start);
+        let content = self.content_from(first_index);
         let is_collapsed = matches!(
             siblings(self.tree.content(content)).last(),
             Some((&Inline::Link { index, .. }, _))
@@ -516,87 +533,116 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Adds the next inline events, up to a block or the end of the current node.
-    /// Returns the end of the last one, or `start` if there are none.
-    fn inline_siblings(&mut self, start: usize) -> usize {
+    /// Adds `first` and the next inline events, up to a block or the end of the
+    /// current node. Returns the end of the last one, or `start` if there are
+    /// none.
+    fn inline_siblings(&mut self, first: Option<EventAndRange<'a>>, start: usize) -> usize {
         let mut previous_end = start;
         let mut is_first = true;
         let mut is_after_text = false;
         // The range of the previous inline, if it is text that is a part of the
         // input.
         let mut last_text: Option<Range<usize>> = None;
-        while let Some((event, Range { start, end })) = self.events.next_inline() {
+        let mut next = first;
+        if next.is_none() {
+            next = self.events.next_inline();
+        }
+        while let Some((event, Range { start, end })) = next {
             let after_gap = is_first || previous_end < start;
             is_first = false;
             previous_end = end;
-            if let Event::Text(value) = event {
-                let start = self.source_start(after_gap, start);
-                let source = &self.text[start..end];
-                if is_after_text
-                    && let Some(Inline::Text { source: last, .. }) = self.tree.inlines.last_mut()
-                {
-                    match &mut last_text {
-                        Some(range) if range.end == start => {
-                            range.end = end;
-                            *last = Cow::Borrowed(&self.text[range.clone()]);
-                        }
-                        _ => {
-                            last_text = None;
-                            last.to_mut().push_str(source);
-                        }
-                    }
-                    if self.need_values
-                        && let Some(last) = self.tree.values.last_mut()
-                    {
-                        last.to_mut().push_str(&value);
-                    }
-                } else {
-                    is_after_text = true;
-                    last_text = Some(start..end);
-                    self.tree.inlines.push(Inline::Text {
-                        source: Cow::Borrowed(source),
-                        value: to_u32(self.tree.values.len()),
-                    });
-                    if self.need_values {
-                        self.tree.values.push(cow_str(value));
-                    }
-                }
-                continue;
-            }
             let source = &self.text[start..end];
-            let inline = match event {
-                Event::Code(text) => Inline::Code {
-                    text: cow_str(text),
-                    fence_len: to_u32(source.len() - source.trim_start_matches('`').len()),
-                },
-                Event::InlineMath(text) => Inline::Math {
-                    display: false,
-                    text: self.multiline(source, cow_str(text), "$"),
-                },
-                Event::DisplayMath(text) => Inline::Math {
-                    display: true,
-                    text: self.multiline(source, cow_str(text), "$$"),
-                },
-                Event::Html(html) | Event::InlineHtml(html) => {
-                    Inline::Html(self.multiline(source, cow_str(html), ""))
+            // Each arm adds its own node, because a common variable for the node
+            // makes this loop slower.
+            let inlines = &mut self.tree.inlines;
+            let mut is_text = false;
+            match event {
+                Event::Text(value) => {
+                    let start = self.source_start(after_gap, start);
+                    self.text(start..end, value, is_after_text, &mut last_text);
+                    is_text = true;
                 }
-                Event::FootnoteReference(label) => Inline::FootnoteReference(cow_str(label)),
-                Event::SoftBreak => Inline::SoftBreak,
-                Event::HardBreak => Inline::HardBreak {
+                Event::Code(text) => {
+                    let fence_len = source.len() - source.trim_start_matches('`').len();
+                    inlines.push(Inline::Code {
+                        text: cow_str(text),
+                        fence_len: to_u32(fence_len),
+                    });
+                }
+                Event::SoftBreak => inlines.push(Inline::SoftBreak),
+                Event::HardBreak => inlines.push(Inline::HardBreak {
                     after_space: self.text[start..].starts_with(' '),
-                },
-                Event::Start(tag) => {
-                    self.inline_container(tag, start..end);
-                    is_after_text = false;
-                    continue;
+                }),
+                Event::Start(tag) => self.inline_container(tag, start..end),
+                Event::InlineMath(text) => {
+                    let display = false;
+                    let text = self.multiline(source, cow_str(text), "$");
+                    self.tree.inlines.push(Inline::Math { display, text });
+                }
+                Event::DisplayMath(text) => {
+                    let display = true;
+                    let text = self.multiline(source, cow_str(text), "$$");
+                    self.tree.inlines.push(Inline::Math { display, text });
+                }
+                Event::Html(html) | Event::InlineHtml(html) => {
+                    let html = self.multiline(source, cow_str(html), "");
+                    self.tree.inlines.push(Inline::Html(html));
+                }
+                Event::FootnoteReference(label) => {
+                    inlines.push(Inline::FootnoteReference(cow_str(label)));
                 }
                 // `item` reads the checkbox. The other events cannot occur here.
-                Event::Text(_) | Event::End(_) | Event::Rule | Event::TaskListMarker(_) => continue,
-            };
-            is_after_text = false;
-            self.tree.inlines.push(inline);
+                Event::TaskListMarker(_) | Event::End(_) | Event::Rule => is_text = is_after_text,
+            }
+            is_after_text = is_text;
+            next = self.events.next_inline();
         }
         previous_end
+    }
+
+    /// Adds text. `range` is its position in the input, and `value` is the text
+    /// that a reader sees.
+    ///
+    /// If `is_after_text` is true, the previous node is also text, and this
+    /// function extends that node. `last_text` is the position of the previous
+    /// text, if the text is a part of the input.
+    #[inline]
+    fn text(
+        &mut self,
+        range: Range<usize>,
+        value: CowStr<'a>,
+        is_after_text: bool,
+        last_text: &mut Option<Range<usize>>,
+    ) {
+        let source = &self.text[range.clone()];
+        if is_after_text
+            && let Some(Inline::Text { source: last, .. }) = self.tree.inlines.last_mut()
+        {
+            match last_text {
+                Some(last_text) if last_text.end == range.start => {
+                    last_text.end = range.end;
+                    *last = Cow::Borrowed(&self.text[last_text.clone()]);
+                }
+                _ => {
+                    *last_text = None;
+                    last.to_mut().push_str(source);
+                }
+            }
+            if self.need_values
+                && let Some(last) = self.tree.values.last_mut()
+            {
+                last.to_mut().push_str(&value);
+            }
+            return;
+        }
+        *last_text = Some(range);
+        self.tree.inlines.push(Inline::Text {
+            source: Cow::Borrowed(source),
+            value: to_u32(self.tree.values.len()),
+        });
+        if self.need_values {
+            self.tree.values.push(cow_str(value));
+        }
     }
 
     fn inline_container(&mut self, tag: Tag<'a>, range: Range<usize>) {

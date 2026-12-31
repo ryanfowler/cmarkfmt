@@ -1,16 +1,15 @@
-//! Converts inline content into fragments of Markdown.
+//! Converts inline content into Markdown.
 
 use std::borrow::Cow;
 
 use pulldown_cmark::LinkType;
 
 use crate::Emphasis;
-use crate::escape::{DelimiterSet, TextSurvey, code_span, escape_delimiters, push_link_target};
-use crate::layout::Fragment;
+use crate::escape::{
+    DELIMITERS, DelimiterSet, TextSurvey, escape_delimiters, push_code_span, push_link_target,
+};
+use crate::layout::LineWriter;
 use crate::tree::{Inline, Link, SpanKind, siblings};
-
-/// The characters that can be a delimiter in one of the syntaxes.
-const DELIMITERS: [char; 5] = ['*', '_', '~', '^', '$'];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Style {
@@ -19,20 +18,18 @@ pub(crate) struct Style {
     pub(crate) keep_markers: bool,
     /// True if the content is in a table cell, where `|` needs an escape.
     pub(crate) in_table: bool,
-    /// True if single spaces inside text must be split into separate fragments
-    /// (needed for `Wrap::Width`).
-    pub(crate) split_words: bool,
 }
 
-/// Converts all inline content of a paragraph, a heading, or a table cell,
-/// reusing `fragments`. `links` are the links of the tree.
-pub(crate) fn fragments_into<'a>(
-    content: &'a [Inline<'a>],
-    links: &'a [Link<'a>],
+/// Writes all inline content of a paragraph, a heading, or a table cell to
+/// `lines`. `links` are the links of the tree.
+///
+/// Returns true if the content has no line breaks that must stay.
+pub(crate) fn write(
+    content: &[Inline<'_>],
+    links: &[Link<'_>],
     mut style: Style,
-    fragments: &mut Vec<Fragment<'a>>,
-) {
-    fragments.clear();
+    lines: LineWriter<'_>,
+) -> bool {
     let mut delimiters = DelimiterSet::default();
     let mut survey = TextSurvey::default();
     survey_content(content, &mut delimiters, &mut survey);
@@ -50,9 +47,10 @@ pub(crate) fn fragments_into<'a>(
         delimiters,
         needs_escapes: delimiters.intersects(survey.delimiters()),
         has_single_spaces: survey.has_single_spaces(),
-        fragments,
+        lines,
     };
     writer.inlines(content, None);
+    writer.lines.finish()
 }
 
 #[inline]
@@ -129,7 +127,7 @@ fn survey_content(content: &[Inline<'_>], delimiters: &mut DelimiterSet, survey:
     }
 }
 
-struct Writer<'a, 'b> {
+struct Writer<'a, 'o> {
     links: &'a [Link<'a>],
     style: Style,
     delimiters: DelimiterSet,
@@ -137,12 +135,12 @@ struct Writer<'a, 'b> {
     needs_escapes: bool,
     /// True if the text has no tabs, no newlines, and no adjacent spaces.
     has_single_spaces: bool,
-    fragments: &'b mut Vec<Fragment<'a>>,
+    lines: LineWriter<'o>,
 }
 
 impl<'a> Writer<'a, '_> {
     /// Writes `content`. `next` is the character after the content.
-    fn inlines(&mut self, content: &'a [Inline<'a>], next: Option<char>) {
+    fn inlines(&mut self, content: &[Inline<'_>], next: Option<char>) {
         let mut nodes = siblings(content).peekable();
         while let Some((inline, children)) = nodes.next() {
             let next = nodes
@@ -152,41 +150,27 @@ impl<'a> Writer<'a, '_> {
         }
     }
 
-    fn inline(&mut self, inline: &'a Inline<'a>, content: &'a [Inline<'a>], next: Option<char>) {
+    fn inline(&mut self, inline: &Inline<'_>, content: &[Inline<'_>], next: Option<char>) {
         match inline {
             Inline::Text { source, .. } => self.text(source, next),
             Inline::Code { text, fence_len } => {
                 let fence_len = self.style.keep_markers.then_some(*fence_len as usize);
-                self.verbatim(Cow::Owned(code_span(text, fence_len)));
+                self.pipe_escaped(|output| push_code_span(output, text, fence_len));
             }
-            Inline::Html(html) => self.verbatim(Cow::Borrowed(html)),
+            Inline::Html(html) => self.verbatim(html),
             Inline::Math { display, text } => {
                 let delimiter = if *display { "$$" } else { "$" };
-                self.verbatim(Cow::Owned(format!("{delimiter}{text}{delimiter}")));
+                self.verbatim(&format!("{delimiter}{text}{delimiter}"));
             }
-            Inline::FootnoteReference(label) => self.verbatim(Cow::Owned(format!("[^{label}]"))),
-            Inline::SoftBreak => self.fragments.push(Fragment::SoftBreak),
-            Inline::HardBreak { after_space } => {
-                let mut after_space = *after_space;
-                let mut needs_space = false;
-                for fragment in self.fragments.iter().rev() {
-                    match fragment {
-                        Fragment::Space | Fragment::SoftBreak => after_space = true,
-                        Fragment::Solid { text, escapable } => {
-                            needs_space = after_space && *escapable && text.ends_with(DELIMITERS);
-                            break;
-                        }
-                        Fragment::HardBreak { .. } => break,
-                    }
-                }
-                self.fragments.push(Fragment::HardBreak { needs_space });
-            }
+            Inline::FootnoteReference(label) => self.verbatim(&format!("[^{label}]")),
+            Inline::SoftBreak => self.lines.soft_break(),
+            Inline::HardBreak { after_space } => self.lines.hard_break(*after_space),
             Inline::Span {
                 kind, delimiter, ..
             } => {
                 // Next to a word, a delimiter is not valid if it also touches a
                 // different delimiter. Thus, nested spans keep their markers.
-                let touches_word = [self.last_char(), next]
+                let touches_word = [self.lines.last_char(), next]
                     .into_iter()
                     .flatten()
                     .any(|neighbor| !is_word_boundary(neighbor));
@@ -200,114 +184,65 @@ impl<'a> Writer<'a, '_> {
 
                 let delimiter = self.delimiter(*kind, delimiter, next);
                 let first_delim = delimiter.chars().next();
-                self.solid(delimiter.clone(), false);
+                self.lines.text(false).push_str(&delimiter);
                 self.inlines(content, first_delim);
-                self.solid(delimiter, false);
+                self.lines.text(false).push_str(&delimiter);
                 self.style.keep_markers = keep_markers;
             }
             Inline::Link { index, .. } => self.link(&self.links[*index as usize], content),
         }
     }
 
-    fn text(&mut self, source: &'a str, next: Option<char>) {
-        if !self.needs_escapes && self.has_single_spaces && !self.style.split_words {
+    fn text(&mut self, source: &str, next: Option<char>) {
+        if !self.needs_escapes && self.has_single_spaces && !self.lines.needs_words() {
             // Only the spaces at the ends can be next to a line break.
             let without_start = source.strip_prefix(' ').unwrap_or(source);
             if without_start.len() < source.len() {
-                self.fragments.push(Fragment::Space);
+                self.lines.space();
             }
             let text = without_start.strip_suffix(' ').unwrap_or(without_start);
             if !text.is_empty() {
-                self.solid(Cow::Borrowed(text), true);
+                self.lines.text(true).push_str(text);
             }
             if text.len() < without_start.len() {
-                self.fragments.push(Fragment::Space);
+                self.lines.space();
             }
             return;
         }
         // The start and the end of a paragraph are the same as whitespace.
-        let before = self.last_char().unwrap_or(' ');
+        let before = self.lines.last_char().unwrap_or(' ');
         let after = next.unwrap_or(' ');
-        match escape_delimiters(source, self.delimiters, before, after) {
-            Cow::Borrowed(text) => {
-                let bytes = text.as_bytes();
-                let mut start = 0;
-                let mut i = 0;
-                if self.style.split_words {
-                    while i < bytes.len() {
-                        if matches!(bytes[i], b' ' | b'\t' | b'\n') {
-                            if i > start {
-                                self.solid(Cow::Borrowed(&text[start..i]), true);
-                            }
-                            self.fragments.push(Fragment::Space);
-                            i += 1;
-                            start = i;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                } else {
-                    while i < bytes.len() {
-                        let split_here = match bytes[i] {
-                            b'\t' | b'\n' => true,
-                            b' ' => {
-                                i == start
-                                    || i + 1 == bytes.len()
-                                    || matches!(bytes[i + 1], b' ' | b'\t' | b'\n')
-                            }
-                            _ => false,
-                        };
-                        if split_here {
-                            if i > start {
-                                self.solid(Cow::Borrowed(&text[start..i]), true);
-                            }
-                            self.fragments.push(Fragment::Space);
-                            i += 1;
-                            start = i;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-                if i > start {
-                    self.solid(Cow::Borrowed(&text[start..i]), true);
-                }
+        let text = escape_delimiters(source, self.delimiters, before, after);
+        for (index, word) in text.split([' ', '\t', '\n']).enumerate() {
+            if index > 0 {
+                self.lines.space();
             }
-            Cow::Owned(text) => {
-                let mut is_first = true;
-                for word in text.split([' ', '\t', '\n']) {
-                    if !is_first {
-                        self.fragments.push(Fragment::Space);
-                    }
-                    is_first = false;
-                    if !word.is_empty() {
-                        self.solid(Cow::Owned(word.to_owned()), true);
-                    }
-                }
+            if !word.is_empty() {
+                self.lines.text(true).push_str(word);
             }
         }
     }
 
     /// Writes text that can have line breaks between its words.
-    fn words(&mut self, source: &'a str) {
+    fn words(&mut self, source: &str) {
         for (index, line) in source.split('\n').enumerate() {
             if index > 0 {
-                self.fragments.push(Fragment::SoftBreak);
+                self.lines.soft_break();
             }
             for (index, word) in line.split_ascii_whitespace().enumerate() {
                 if index > 0 {
-                    self.fragments.push(Fragment::Space);
+                    self.lines.space();
                 }
-                self.solid(Cow::Borrowed(word), false);
+                self.lines.text(false).push_str(word);
             }
         }
     }
 
-    fn link(&mut self, link: &'a Link<'a>, content: &'a [Inline<'a>]) {
+    fn link(&mut self, link: &Link<'_>, content: &[Inline<'_>]) {
         let open = if link.image { "![" } else { "[" };
         match link.kind {
             LinkType::Autolink | LinkType::Email | LinkType::WikiLink { .. } => {
-                self.solid(Cow::Borrowed(&link.source), false)
+                self.lines.verbatim(&link.source);
             }
 
             // The text of these links is also the label. A change to the text
@@ -315,29 +250,32 @@ impl<'a> Writer<'a, '_> {
             // whitespace can change.
             LinkType::Collapsed | LinkType::CollapsedUnknown => {
                 self.words(&link.source);
-                self.solid(Cow::Borrowed("[]"), false);
+                self.lines.text(false).push_str("[]");
             }
             LinkType::Shortcut | LinkType::ShortcutUnknown => self.words(&link.source),
             LinkType::Inline | LinkType::Reference | LinkType::ReferenceUnknown => {
-                self.solid(Cow::Borrowed(open), false);
+                self.lines.text(false).push_str(open);
                 self.inlines(content, Some(']'));
                 if link.kind == LinkType::Inline {
-                    let mut suffix = String::with_capacity(link.dest.len() + link.title.len() + 6);
-                    suffix.push_str("](");
-                    if !link.dest.is_empty() || !link.title.is_empty() {
-                        push_link_target(&mut suffix, &link.dest, &link.title);
-                    }
-                    suffix.push(')');
-                    self.verbatim(Cow::Owned(suffix));
+                    self.pipe_escaped(|output| {
+                        output.push_str("](");
+                        if !link.dest.is_empty() || !link.title.is_empty() {
+                            push_link_target(output, &link.dest, &link.title);
+                        }
+                        output.push(')');
+                    });
                 } else {
-                    self.solid(Cow::Owned(format!("][{}]", link.label)), false);
+                    let output = self.lines.text(false);
+                    output.push_str("][");
+                    output.push_str(&link.label);
+                    output.push(']');
                 }
             }
         }
     }
 
     /// Selects the delimiter for a span. `next` is the character after it.
-    fn delimiter(&self, kind: SpanKind, source: &'a str, next: Option<char>) -> Cow<'a, str> {
+    fn delimiter<'s>(&self, kind: SpanKind, source: &'s str, next: Option<char>) -> Cow<'s, str> {
         if self.style.keep_markers {
             return Cow::Borrowed(source);
         }
@@ -348,7 +286,7 @@ impl<'a> Writer<'a, '_> {
             SpanKind::Emphasis => self.preferred_emphasis(),
         };
         let other = if preferred == '*' { '_' } else { '*' };
-        let previous = self.last_char();
+        let previous = self.lines.last_char();
         let is_valid = |marker: char| {
             [previous, next]
                 .into_iter()
@@ -372,13 +310,6 @@ impl<'a> Writer<'a, '_> {
         match self.style.emphasis {
             Emphasis::Asterisk => '*',
             Emphasis::Underscore => '_',
-        }
-    }
-
-    fn last_char(&self) -> Option<char> {
-        match self.fragments.last()? {
-            Fragment::Solid { text, .. } => text.chars().next_back(),
-            _ => Some(' '),
         }
     }
 
@@ -409,17 +340,25 @@ impl<'a> Writer<'a, '_> {
     }
 
     /// Writes text whose escapes the parser has removed.
-    fn verbatim(&mut self, text: Cow<'a, str>) {
-        let text = if self.style.in_table && text.contains('|') {
-            Cow::Owned(text.replace('|', "\\|"))
+    fn verbatim(&mut self, text: &str) {
+        if self.style.in_table && text.contains('|') {
+            self.lines.verbatim(&text.replace('|', "\\|"));
         } else {
-            text
-        };
-        self.solid(text, false);
+            self.lines.verbatim(text);
+        }
     }
 
-    fn solid(&mut self, text: Cow<'a, str>, escapable: bool) {
-        self.fragments.push(Fragment::Solid { text, escapable });
+    /// Does the same as [`Writer::verbatim`] for text that `append` adds to its
+    /// argument. The text must not contain a line break.
+    fn pipe_escaped(&mut self, append: impl FnOnce(&mut String)) {
+        let output = self.lines.text(false);
+        let start = output.len();
+        append(output);
+        if self.style.in_table && output[start..].contains('|') {
+            let escaped = output[start..].replace('|', "\\|");
+            output.truncate(start);
+            output.push_str(&escaped);
+        }
     }
 }
 
