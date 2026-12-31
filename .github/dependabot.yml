@@ -8,13 +8,6 @@ updates:
     time: "06:00"
     timezone: "America/Vancouver"
   open-pull-requests-limit: 10
-  groups:
-    # A new parser can change the output, so it gets a separate pull request.
-    cargo:
-      patterns:
-      - "*"
-      exclude-patterns:
-      - pulldown-cmark
 - package-ecosystem: github-actions
   directory: "/"
   schedule:
@@ -22,7 +15,3 @@ updates:
     day: monday
     time: "06:00"
     timezone: "America/Vancouver"
-  groups:
-    github-actions:
-      patterns:
-      - "*"
