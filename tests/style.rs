@@ -124,6 +124,17 @@ mod lists {
         check("1. a\n1) b", "1. a\n\n1) b\n");
     }
 
+    /// The parser gives this item a range that starts before its marker.
+    #[test]
+    fn checkbox_after_definition_text() {
+        let formatter = Formatter::new().syntax(Syntax::Extended).verify(true);
+        let output = "x\n: 1\n  [a][]\n  - [ ] b\n";
+        assert_eq!(
+            formatter.format("x\n:1\n[a][]\n\t- [ ] b\n").as_deref(),
+            Ok(output)
+        );
+    }
+
     #[test]
     fn tasks() {
         check("* [X] a\n* [ ] b\n  c", "- [x] a\n- [ ] b\n  c\n");

@@ -435,14 +435,9 @@ impl<'a> Builder<'a> {
             .trim_start_matches(|c: char| c.is_ascii_digit());
         // The rest of the marker is one ASCII character.
         let mut content = (end - marker.len() + 1).min(end);
-        let can_have_checkbox = self.text[content..end]
-            .trim_start_matches(is_prefix)
-            .starts_with('[');
-        let checkbox = if can_have_checkbox {
-            self.checkbox()
-        } else {
-            None
-        };
+        // Do not look for `[` in the text, because the range of an item from the
+        // parser can start before its marker.
+        let checkbox = self.checkbox();
         if let Some((_, end)) = checkbox {
             content = end;
         }
