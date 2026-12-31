@@ -27,7 +27,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use document::Document;
-use render::Renderer;
+use render::{DocumentWriter, Renderer};
 use semantics::Token;
 use tree::Block;
 
@@ -249,27 +249,47 @@ impl Formatter {
     /// Formats a Markdown document.
     pub fn format(&self, input: &str) -> Result<String, Error> {
         let document = Document::new(input, self.syntax);
-        let mut blocks = parse::parse(&document.body, self.syntax, self.verify)?;
-        if let Some(format) = &self.code_formatter {
-            tree::format_code(&mut blocks, &**format);
-        }
         let output = if self.verify {
+            let mut blocks = parse::parse(&document.body, self.syntax, true)?;
+            self.format_code(&mut blocks);
             self.render_verified(&document, &blocks)?
         } else {
-            self.render(&document, &blocks, false)
+            self.render_input(&document)?
         };
         Ok(document.finish(output, self.line_ending))
     }
 
-    fn render(&self, document: &Document<'_>, blocks: &[Block<'_>], keep_markers: bool) -> String {
-        let renderer = Renderer {
+    /// Applies the code formatter to `blocks`.
+    fn format_code(&self, blocks: &mut [Block<'_>]) {
+        if let Some(format) = &self.code_formatter {
+            tree::format_code(blocks, &**format);
+        }
+    }
+
+    fn renderer(&self, keep_markers: bool) -> Renderer {
+        Renderer {
             syntax: self.syntax,
             wrap: self.wrap,
             emphasis: self.emphasis,
             bullet: self.bullet,
             keep_markers,
-        };
-        document.with_body(renderer.document(
+        }
+    }
+
+    /// Parses and renders one block of `document` at a time.
+    fn render_input(&self, document: &Document<'_>) -> Result<String, Error> {
+        let renderer = self.renderer(false);
+        let mut writer =
+            DocumentWriter::new(&renderer, document.has_front_matter(), document.body.len());
+        parse::for_each_block(&document.body, self.syntax, false, |mut block| {
+            self.format_code(std::slice::from_mut(&mut block));
+            writer.push(block);
+        })?;
+        Ok(document.with_body(writer.finish()))
+    }
+
+    fn render(&self, document: &Document<'_>, blocks: &[Block<'_>], keep_markers: bool) -> String {
+        document.with_body(self.renderer(keep_markers).document(
             blocks,
             document.has_front_matter(),
             document.body.len(),
