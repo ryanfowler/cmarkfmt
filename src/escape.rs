@@ -26,30 +26,40 @@ const BLOCK_TAGS: &[&str] = &[
 /// Returns true if `line` can be the first line of a block that is not a
 /// paragraph.
 pub(crate) fn starts_block(line: &str, syntax: Syntax) -> bool {
+    starts_block_inner(line, syntax, false)
+}
+
+/// Returns true if `format!("{line} x")` can be the first line of a block that
+/// is not a paragraph, without allocating.
+pub(crate) fn starts_block_with_x(line: &str, syntax: Syntax) -> bool {
+    starts_block_inner(line, syntax, true)
+}
+
+fn starts_block_inner(line: &str, syntax: Syntax, trailing_x: bool) -> bool {
     let is_marker = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t']);
-    let Some(first) = line.chars().next() else {
+    let Some(&first) = line.as_bytes().first() else {
         return false;
     };
     match first {
-        '#' => {
+        b'#' => {
             let rest = line.trim_start_matches('#');
             line.len() - rest.len() <= 6 && is_marker(rest)
         }
-        '>' => true,
-        '-' | '+' | '*' if is_marker(&line[1..]) => true,
-        '-' | '*' | '_' => is_thematic_break(line),
-        '0'..='9' => {
+        b'>' => true,
+        b'-' | b'+' | b'*' if is_marker(&line[1..]) => true,
+        b'-' | b'*' | b'_' => !trailing_x && is_thematic_break(line),
+        b'0'..=b'9' => {
             let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
             line.len() - rest.len() <= 9 && rest.starts_with(['.', ')']) && is_marker(&rest[1..])
         }
-        '`' => {
+        b'`' => {
             let rest = line.trim_start_matches('`');
             line.len() - rest.len() >= 3 && !rest.contains('`')
         }
-        '~' => line.starts_with("~~~"),
-        '<' => starts_html_block(line),
-        '[' => syntax != Syntax::CommonMark && line.starts_with("[^") && line.contains("]:"),
-        ':' => syntax == Syntax::Extended,
+        b'~' => line.starts_with("~~~"),
+        b'<' => starts_html_block(line),
+        b'[' => syntax != Syntax::CommonMark && line.starts_with("[^") && line.contains("]:"),
+        b':' => syntax == Syntax::Extended,
         _ => false,
     }
 }
@@ -100,19 +110,34 @@ fn label_len(text: &str) -> Option<usize> {
 /// paragraph into a heading or a table.
 pub(crate) fn interrupts_paragraph(line: &str, syntax: Syntax) -> bool {
     let line = line.trim_end();
-    let consists_of = |chars: &[char]| line.chars().all(|c| chars.contains(&c));
-    match line.chars().next() {
+    let consists_of = |bytes: &[u8]| line.bytes().all(|b| bytes.contains(&b));
+    match line.as_bytes().first() {
         // An empty item cannot interrupt a paragraph.
-        Some('*' | '+') if line.len() == 1 => false,
-        Some('0'..='9') => {
+        Some(b'*' | b'+') if line.len() == 1 => false,
+        Some(b'0'..=b'9') => {
             // Only a list that starts at 1 can interrupt a paragraph.
             let number = line.trim_start_matches('0');
-            starts_block(line, syntax) && number.starts_with("1") && number[2..].starts_with(' ')
+            starts_block(line, syntax) && number.starts_with('1') && number[2..].starts_with(' ')
         }
-        Some('=') => consists_of(&['=']),
-        Some('-' | ':' | '|') if line.contains('-') && consists_of(&['-', ':', '|', ' ']) => true,
+        Some(b'=') => consists_of(b"="),
+        Some(b'-' | b':' | b'|') if line.contains('-') && consists_of(b"-:| ") => true,
 
         _ => starts_block(line, syntax),
+    }
+}
+
+/// Returns true if `format!("{line} x")` can end the paragraph before it,
+/// without allocating.
+pub(crate) fn interrupts_paragraph_with_x(line: &str, syntax: Syntax) -> bool {
+    match line.as_bytes().first() {
+        Some(b'0'..=b'9') => {
+            let number = line.trim_start_matches('0');
+            starts_block_with_x(line, syntax)
+                && number.starts_with('1')
+                && (number[2..].is_empty() || number[2..].starts_with(' '))
+        }
+        Some(b'=') => false,
+        _ => starts_block_with_x(line, syntax),
     }
 }
 
@@ -146,16 +171,31 @@ fn starts_html_block(line: &str) -> bool {
 
 /// Adds a backslash to text that [`starts_block`] or [`interrupts_paragraph`].
 pub(crate) fn escape_line_start(line: &str) -> String {
+    let mut output = String::with_capacity(line.len() + 2);
+    push_escaped_line_start(&mut output, line);
+    output
+}
+
+/// Appends `line` with a backslash to prevent [`starts_block`] or
+/// [`interrupts_paragraph`].
+pub(crate) fn push_escaped_line_start(output: &mut String, line: &str) {
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
     let (number, rest) = line.split_at(digits);
     let marker = rest.chars().next().unwrap_or_default();
     if !matches!(marker, '~' | '*' | '_') {
-        return format!("{number}\\{rest}");
+        output.push_str(number);
+        output.push('\\');
+        output.push_str(rest);
+        return;
     }
     // The other characters of the run could be a delimiter.
     let tail = rest.trim_start_matches(marker);
-    let run = &rest[..rest.len() - tail.len()];
-    format!("{}{tail}", run.replace(marker, &format!("\\{marker}")))
+    let run_len = rest.len() - tail.len();
+    for _ in 0..run_len {
+        output.push('\\');
+        output.push(marker);
+    }
+    output.push_str(tail);
 }
 
 /// Escapes each character in `delimiters` that could open or close a span.
@@ -204,15 +244,55 @@ pub(crate) fn escape_delimiters<'a>(
 /// Returns a code span that contains `text`. If `fence_len` is `None`, the
 /// fence is as short as possible.
 pub(crate) fn code_span(text: &str, fence_len: Option<usize>) -> String {
-    let runs: BTreeSet<usize> = text.split(|c| c != '`').map(str::len).collect();
-    let shortest = || (1..).find(|len| !runs.contains(len)).unwrap_or(1);
-    let fence = "`".repeat(fence_len.unwrap_or_else(shortest));
-    let is_blank = text.chars().all(|c| c == ' ');
-    let is_padded = text.starts_with(' ') && text.ends_with(' ') && !is_blank;
-    if is_padded || text.starts_with('`') || text.ends_with('`') {
-        format!("{fence} {text} {fence}")
-    } else {
-        format!("{fence}{text}{fence}")
+    let fence_len = fence_len.unwrap_or_else(|| shortest_backtick_fence(text));
+    let is_padded =
+        text.starts_with(' ') && text.ends_with(' ') && !text.bytes().all(|b| b == b' ');
+    let pad = is_padded || text.starts_with('`') || text.ends_with('`');
+    let mut output = String::with_capacity(text.len() + fence_len * 2 + if pad { 2 } else { 0 });
+    for _ in 0..fence_len {
+        output.push('`');
+    }
+    if pad {
+        output.push(' ');
+    }
+    output.push_str(text);
+    if pad {
+        output.push(' ');
+    }
+    for _ in 0..fence_len {
+        output.push('`');
+    }
+    output
+}
+
+fn shortest_backtick_fence(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut mask: u64 = 0;
+    let mut extra: Option<BTreeSet<usize>> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let len = i - start;
+            if len <= 64 {
+                mask |= 1u64 << (len - 1);
+            } else {
+                extra.get_or_insert_with(BTreeSet::new).insert(len);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let trailing = mask.trailing_ones() as usize;
+    if trailing < 64 {
+        return trailing + 1;
+    }
+    match extra {
+        Some(runs) => (65..).find(|len| !runs.contains(len)).unwrap_or(65),
+        None => 65,
     }
 }
 

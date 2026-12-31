@@ -3,8 +3,8 @@
 use unicode_width::UnicodeWidthStr;
 
 use crate::escape::{
-    escape_line_start, escape_link_definition, has_definition_label, interrupts_paragraph,
-    starts_block,
+    escape_link_definition, has_definition_label, interrupts_paragraph,
+    interrupts_paragraph_with_x, push_escaped_line_start, starts_block, starts_block_with_x,
 };
 
 use crate::{Syntax, Wrap};
@@ -30,18 +30,49 @@ pub(crate) enum Fragment {
     },
 }
 
+/// Returns the display width of `text`, using a fast path for printable ASCII.
+#[inline]
+fn display_width(text: &str) -> usize {
+    if text.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        text.len()
+    } else {
+        text.width()
+    }
+}
+
 /// Returns the content on one line. Returns `None` if this is not possible.
 pub(crate) fn single_line(fragments: &[Fragment]) -> Option<String> {
-    let is_multiline = |fragment: &Fragment| match fragment {
-        Fragment::HardBreak { .. } => true,
-        Fragment::Solid { text, .. } => text.contains('\n'),
-        _ => false,
-    };
-    if fragments.iter().any(is_multiline) {
-        return None;
+    let mut cap = 0;
+    for fragment in fragments {
+        match fragment {
+            Fragment::HardBreak { .. } => return None,
+            Fragment::Solid { text, .. } => {
+                if text.contains('\n') {
+                    return None;
+                }
+                cap += text.len();
+            }
+            Fragment::Space | Fragment::SoftBreak => cap += 1,
+        }
     }
-    // The syntax has an effect only at the start of a line.
-    Some(lines(fragments, Wrap::Never, Syntax::CommonMark, false))
+    let mut output = String::with_capacity(cap);
+    let mut need_space = false;
+    for fragment in fragments {
+        match fragment {
+            Fragment::Solid { text, .. } => {
+                if need_space && !output.is_empty() {
+                    output.push(' ');
+                }
+                need_space = false;
+                output.push_str(text);
+            }
+            Fragment::Space | Fragment::SoftBreak => {
+                need_space = true;
+            }
+            Fragment::HardBreak { .. } => unreachable!(),
+        }
+    }
+    Some(output)
 }
 
 /// Returns the content as the lines of a paragraph.
@@ -62,24 +93,43 @@ pub(crate) fn lines(
     let mut layout = Layout {
         output: String::new(),
         line: String::new(),
+        current_width: 0,
+        track_width: matches!(wrap, Wrap::Width(_)),
         line_escapable: false,
         syntax,
         at_line_start,
     };
     let mut break_pending = false;
-    for word in words(fragments) {
-        match word {
-            Word::Text { text, escapable } => {
+    let mut word_buf = String::new();
+    let mut index = 0;
+    while index < fragments.len() {
+        match &fragments[index] {
+            Fragment::Solid { text, escapable } => {
+                let escapable = *escapable;
+                let text: &str = if matches!(fragments.get(index + 1), Some(Fragment::Solid { .. }))
+                {
+                    word_buf.clear();
+                    word_buf.push_str(text);
+                    index += 1;
+                    while let Some(Fragment::Solid { text, .. }) = fragments.get(index) {
+                        word_buf.push_str(text);
+                        index += 1;
+                    }
+                    &word_buf
+                } else {
+                    index += 1;
+                    text.as_str()
+                };
                 let breaks = !layout.line.is_empty()
                     && match wrap {
                         Wrap::Preserve => break_pending,
                         Wrap::Never => false,
                         Wrap::Width(width) => {
                             let first = text.split('\n').next().unwrap_or_default();
-                            layout.line_width() + 1 + first.width() > width
+                            layout.line_width() + 1 + display_width(first) > width
                                 && !layout.is_html_tag()
-                                && !interrupts_paragraph(&text, syntax)
-                                && !interrupts_paragraph(&format!("{text} x"), syntax)
+                                && !interrupts_paragraph(text, syntax)
+                                && !interrupts_paragraph_with_x(text, syntax)
                         }
                     };
                 if breaks {
@@ -87,24 +137,35 @@ pub(crate) fn lines(
                     layout.end_line();
                 } else if !layout.line.is_empty() {
                     layout.line.push(' ');
+                    layout.current_width += 1;
                 }
                 if layout.line.is_empty() {
                     layout.line_escapable = escapable;
                 }
-                layout.push(&text);
+                layout.push(text);
                 break_pending = false;
             }
-            Word::SoftBreak => break_pending = true,
-            Word::HardBreak { needs_space } => {
+            Fragment::Space => {
+                index += 1;
+            }
+            Fragment::SoftBreak => {
+                break_pending = true;
+                index += 1;
+            }
+            Fragment::HardBreak { needs_space } => {
+                let needs_space = *needs_space;
                 layout.escape_line_end();
                 if break_pending && wrap == Wrap::Preserve {
                     layout.end_line();
                 } else if needs_space {
                     layout.line.push(' ');
+                    layout.current_width += 1;
                 }
                 layout.line.push('\\');
+                layout.current_width += 1;
                 layout.end_line();
                 break_pending = false;
+                index += 1;
             }
         }
     }
@@ -136,44 +197,14 @@ fn is_fragile(fragments: &[Fragment]) -> bool {
     start.starts_with("```") || has_definition_label(start)
 }
 
-enum Word {
-    Text { text: String, escapable: bool },
-    SoftBreak,
-    HardBreak { needs_space: bool },
-}
-
-/// Joins fragments that have no space between them.
-fn words(fragments: &[Fragment]) -> Vec<Word> {
-    let mut words = Vec::new();
-    let mut joins = false;
-    for fragment in fragments {
-        match fragment {
-            Fragment::Solid { text, escapable } => {
-                match words.last_mut() {
-                    Some(Word::Text { text: last, .. }) if joins => last.push_str(text),
-                    _ => words.push(Word::Text {
-                        text: text.clone(),
-                        escapable: *escapable,
-                    }),
-                }
-                joins = true;
-                continue;
-            }
-            Fragment::Space => {}
-            Fragment::SoftBreak => words.push(Word::SoftBreak),
-            Fragment::HardBreak { needs_space } => words.push(Word::HardBreak {
-                needs_space: *needs_space,
-            }),
-        }
-        joins = false;
-    }
-    words
-}
-
 struct Layout {
     /// The complete lines.
     output: String,
     line: String,
+    /// Display width of the portion of `line` after its last `\n`.
+    current_width: usize,
+    /// True if `current_width` needs to be maintained (for `Wrap::Width`).
+    track_width: bool,
     /// True if a backslash can escape the first character of the line.
     line_escapable: bool,
     syntax: Syntax,
@@ -185,9 +216,8 @@ impl Layout {
     /// Returns the width of the line before the next word. This includes the
     /// escape that the line needs with that word.
     fn line_width(&self) -> usize {
-        let width = self.line.rsplit('\n').next().unwrap_or_default().width();
-        let is_escaped = self.line_escapable && self.is_block_start(&format!("{} x", self.line));
-        width + usize::from(is_escaped)
+        let is_escaped = self.line_escapable && self.is_block_start_with_x();
+        self.current_width + usize::from(is_escaped)
     }
 
     /// Returns true if `line` would not be a part of the paragraph.
@@ -196,6 +226,16 @@ impl Layout {
             self.at_line_start && starts_block(line, self.syntax)
         } else {
             interrupts_paragraph(line, self.syntax)
+        }
+    }
+
+    /// Returns true if `format!("{} x", self.line)` would not be a part of the
+    /// paragraph.
+    fn is_block_start_with_x(&self) -> bool {
+        if self.output.is_empty() {
+            self.at_line_start && starts_block_with_x(&self.line, self.syntax)
+        } else {
+            interrupts_paragraph_with_x(&self.line, self.syntax)
         }
     }
 
@@ -209,10 +249,17 @@ impl Layout {
                 if !is_indented && interrupts_paragraph(content, self.syntax) {
                     self.line.push_str(INDENT);
                     self.line.push_str(content);
+                    if self.track_width {
+                        self.current_width = INDENT.len() + display_width(content);
+                    }
                     continue;
                 }
+                self.current_width = 0;
             }
             self.line.push_str(line);
+            if self.track_width {
+                self.current_width += display_width(line);
+            }
         }
     }
 
@@ -227,28 +274,30 @@ impl Layout {
         let backslashes = self.line.len() - self.line.trim_end_matches('\\').len();
         if backslashes % 2 == 1 {
             self.line.push('\\');
+            self.current_width += 1;
         }
     }
 
     fn end_line(&mut self) {
-        let is_block_start = self.is_block_start(&self.line);
-        let line = std::mem::take(&mut self.line);
-        if line.is_empty() {
+        if self.line.is_empty() {
             return;
         }
+        let is_block_start = self.is_block_start(&self.line);
         let is_first = self.output.is_empty();
         if !is_first {
             self.output.push('\n');
         }
         // A backslash has no effect if backticks close a code span.
-        let can_escape = self.line_escapable && (is_first || !line.starts_with('`'));
+        let can_escape = self.line_escapable && (is_first || !self.line.starts_with('`'));
         if is_block_start && can_escape {
-            self.output.push_str(&escape_line_start(&line));
-            return;
+            push_escaped_line_start(&mut self.output, &self.line);
+        } else {
+            if is_block_start && !is_first {
+                self.output.push_str(INDENT);
+            }
+            self.output.push_str(&self.line);
         }
-        if is_block_start && !is_first {
-            self.output.push_str(INDENT);
-        }
-        self.output.push_str(&line);
+        self.line.clear();
+        self.current_width = 0;
     }
 }
