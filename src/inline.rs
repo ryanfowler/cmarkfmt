@@ -1,9 +1,11 @@
 //! Converts inline content into fragments of Markdown.
 
+use std::borrow::Cow;
+
 use pulldown_cmark::LinkType;
 
 use crate::Emphasis;
-use crate::escape::{code_span, escape_delimiters, link_target};
+use crate::escape::{DelimiterSet, code_span, escape_delimiters, link_target};
 use crate::layout::Fragment;
 use crate::tree::{Inline, Link, SpanKind};
 
@@ -20,83 +22,87 @@ pub(crate) struct Style {
 }
 
 /// Converts all inline content of a paragraph, a heading, or a table cell.
-pub(crate) fn fragments(content: &[Inline], mut style: Style) -> Vec<Fragment> {
+pub(crate) fn fragments<'a>(content: &'a [Inline], mut style: Style) -> Vec<Fragment<'a>> {
     // Many Markdown tools make a link from a plain URL. A new delimiter or a
     // new escape can damage the URL.
-    style.keep_markers |= has_fragile_url(content);
-    let mut delimiters = String::new();
+    if !style.keep_markers && has_fragile_url(content) {
+        style.keep_markers = true;
+    }
+    let mut delimiters = DelimiterSet::default();
     if !style.keep_markers {
         collect_delimiters(content, &mut delimiters);
     }
     let mut writer = Writer {
         style,
         delimiters,
-        fragments: Vec::new(),
+        fragments: Vec::with_capacity(content.len() * 2),
     };
     writer.inlines(content, None);
     writer.fragments
 }
 
+#[inline]
+fn contains_url(text: &str) -> bool {
+    text.len() >= 3 && (text.contains("://") || (text.len() >= 4 && text.contains("www.")))
+}
+
 /// Returns true if there is a plain URL that contains or touches a delimiter.
 fn has_fragile_url(content: &[Inline]) -> bool {
-    let is_url = |word: &str| word.contains("://") || word.contains("www.");
     content
         .iter()
         .enumerate()
         .any(|(index, inline)| match inline {
             Inline::Text { source, .. } => {
+                if !contains_url(source) {
+                    return false;
+                }
                 let touches_span = matches!(content.get(index + 1), Some(Inline::Span { .. }));
                 let last = source
                     .rsplit(char::is_whitespace)
                     .next()
                     .unwrap_or_default();
-                touches_span && is_url(last)
+                touches_span && contains_url(last)
                     || source
                         .split_whitespace()
-                        .any(|word| is_url(word) && word.contains(DELIMITERS))
+                        .any(|word| contains_url(word) && word.contains(DELIMITERS))
             }
-            Inline::Span { content, .. } => {
-                has_fragile_url(content)
-                    || content.iter().any(
-                        |inline| matches!(inline, Inline::Text { source, .. } if is_url(source)),
-                    )
-            }
+            Inline::Span { content, .. } => has_fragile_url(content)
+                || content.iter().any(
+                    |inline| matches!(inline, Inline::Text { source, .. } if contains_url(source)),
+                ),
             _ => false,
         })
 }
 
 /// Finds the delimiters that are active in the content. Literal characters
 /// need an escape only if they can match one of these.
-fn collect_delimiters(content: &[Inline], delimiters: &mut String) {
+fn collect_delimiters(content: &[Inline], delimiters: &mut DelimiterSet) {
     for inline in content {
         match inline {
             Inline::Span { kind, content, .. } => {
-                let active = match kind {
-                    SpanKind::Emphasis | SpanKind::Strong => "*_",
-                    SpanKind::Strikethrough | SpanKind::Subscript => "~",
-                    SpanKind::Superscript => "^",
-                };
-                if !delimiters.contains(active) {
-                    delimiters.push_str(active);
+                match kind {
+                    SpanKind::Emphasis | SpanKind::Strong => delimiters.insert_emphasis(),
+                    SpanKind::Strikethrough | SpanKind::Subscript => delimiters.insert_tilde(),
+                    SpanKind::Superscript => delimiters.insert_caret(),
                 }
                 collect_delimiters(content, delimiters);
             }
             Inline::Link(link) => collect_delimiters(&link.content, delimiters),
-            Inline::Code { .. } if !delimiters.contains('`') => delimiters.push('`'),
+            Inline::Code { .. } => delimiters.insert_backtick(),
             _ => {}
         }
     }
 }
 
-struct Writer {
+struct Writer<'a> {
     style: Style,
-    delimiters: String,
-    fragments: Vec<Fragment>,
+    delimiters: DelimiterSet,
+    fragments: Vec<Fragment<'a>>,
 }
 
-impl Writer {
+impl<'a> Writer<'a> {
     /// Writes `content`. `next` is the character after the content.
-    fn inlines(&mut self, content: &[Inline], next: Option<char>) {
+    fn inlines(&mut self, content: &'a [Inline], next: Option<char>) {
         for (index, inline) in content.iter().enumerate() {
             let next = content
                 .get(index + 1)
@@ -105,19 +111,19 @@ impl Writer {
         }
     }
 
-    fn inline(&mut self, inline: &Inline, next: Option<char>) {
+    fn inline(&mut self, inline: &'a Inline, next: Option<char>) {
         match inline {
             Inline::Text { source, .. } => self.text(source, next),
             Inline::Code { text, fence_len } => {
                 let fence_len = self.style.keep_markers.then_some(*fence_len);
-                self.verbatim(&code_span(text, fence_len));
+                self.verbatim(Cow::Owned(code_span(text, fence_len)));
             }
-            Inline::Html(html) => self.verbatim(html),
+            Inline::Html(html) => self.verbatim(Cow::Borrowed(html)),
             Inline::Math { display, text } => {
                 let delimiter = if *display { "$$" } else { "$" };
-                self.verbatim(&format!("{delimiter}{text}{delimiter}"));
+                self.verbatim(Cow::Owned(format!("{delimiter}{text}{delimiter}")));
             }
-            Inline::FootnoteReference(label) => self.verbatim(&format!("[^{label}]")),
+            Inline::FootnoteReference(label) => self.verbatim(Cow::Owned(format!("[^{label}]"))),
             Inline::SoftBreak => self.fragments.push(Fragment::SoftBreak),
             Inline::HardBreak { after_space } => {
                 let mut after_space = *after_space;
@@ -153,8 +159,9 @@ impl Writer {
                 self.style.keep_markers |= touches_word && touches_span;
 
                 let delimiter = self.delimiter(*kind, delimiter, next);
+                let first_delim = delimiter.chars().next();
                 self.solid(delimiter.clone(), false);
-                self.inlines(content, delimiter.chars().next());
+                self.inlines(content, first_delim);
                 self.solid(delimiter, false);
                 self.style.keep_markers = keep_markers;
             }
@@ -162,25 +169,40 @@ impl Writer {
         }
     }
 
-    fn text(&mut self, source: &str, next: Option<char>) {
+    fn text(&mut self, source: &'a str, next: Option<char>) {
         // The start and the end of a paragraph are the same as whitespace.
         let before = self.last_char().unwrap_or(' ');
         let after = next.unwrap_or(' ');
-        let text = escape_delimiters(source, &self.delimiters, before, after).into_owned();
-        let mut is_first = true;
-        for word in text.split([' ', '\t', '\n']) {
-            if !is_first {
-                self.fragments.push(Fragment::Space);
+        match escape_delimiters(source, self.delimiters, before, after) {
+            Cow::Borrowed(text) => {
+                let mut is_first = true;
+                for word in text.split([' ', '\t', '\n']) {
+                    if !is_first {
+                        self.fragments.push(Fragment::Space);
+                    }
+                    is_first = false;
+                    if !word.is_empty() {
+                        self.solid(Cow::Borrowed(word), true);
+                    }
+                }
             }
-            is_first = false;
-            if !word.is_empty() {
-                self.solid(word.to_owned(), true);
+            Cow::Owned(text) => {
+                let mut is_first = true;
+                for word in text.split([' ', '\t', '\n']) {
+                    if !is_first {
+                        self.fragments.push(Fragment::Space);
+                    }
+                    is_first = false;
+                    if !word.is_empty() {
+                        self.solid(Cow::Owned(word.to_owned()), true);
+                    }
+                }
             }
         }
     }
 
     /// Writes text that can have line breaks between its words.
-    fn words(&mut self, source: &str) {
+    fn words(&mut self, source: &'a str) {
         for (index, line) in source.split('\n').enumerate() {
             if index > 0 {
                 self.fragments.push(Fragment::SoftBreak);
@@ -189,16 +211,16 @@ impl Writer {
                 if index > 0 {
                     self.fragments.push(Fragment::Space);
                 }
-                self.solid(word.to_owned(), false);
+                self.solid(Cow::Borrowed(word), false);
             }
         }
     }
 
-    fn link(&mut self, link: &Link) {
+    fn link(&mut self, link: &'a Link) {
         let open = if link.image { "![" } else { "[" };
         match link.kind {
             LinkType::Autolink | LinkType::Email | LinkType::WikiLink { .. } => {
-                self.solid(link.source.clone(), false)
+                self.solid(Cow::Borrowed(&link.source), false)
             }
 
             // The text of these links is also the label. A change to the text
@@ -206,11 +228,11 @@ impl Writer {
             // whitespace can change.
             LinkType::Collapsed | LinkType::CollapsedUnknown => {
                 self.words(&link.source);
-                self.solid("[]".to_owned(), false);
+                self.solid(Cow::Borrowed("[]"), false);
             }
             LinkType::Shortcut | LinkType::ShortcutUnknown => self.words(&link.source),
             LinkType::Inline | LinkType::Reference | LinkType::ReferenceUnknown => {
-                self.solid(open.to_owned(), false);
+                self.solid(Cow::Borrowed(open), false);
                 self.inlines(&link.content, Some(']'));
                 if link.kind == LinkType::Inline {
                     let target = if link.dest.is_empty() && link.title.is_empty() {
@@ -218,22 +240,22 @@ impl Writer {
                     } else {
                         link_target(&link.dest, &link.title)
                     };
-                    self.verbatim(&format!("]({target})"));
+                    self.verbatim(Cow::Owned(format!("]({target})")));
                 } else {
-                    self.solid(format!("][{}]", link.label), false);
+                    self.solid(Cow::Owned(format!("][{}]", link.label)), false);
                 }
             }
         }
     }
 
     /// Selects the delimiter for a span. `next` is the character after it.
-    fn delimiter(&self, kind: SpanKind, source: &str, next: Option<char>) -> String {
+    fn delimiter(&self, kind: SpanKind, source: &'a str, next: Option<char>) -> Cow<'a, str> {
         if self.style.keep_markers {
-            return source.to_owned();
+            return Cow::Borrowed(source);
         }
         let preferred = match kind {
-            SpanKind::Strikethrough => return "~~".to_owned(),
-            SpanKind::Superscript | SpanKind::Subscript => return source.to_owned(),
+            SpanKind::Strikethrough => return Cow::Borrowed("~~"),
+            SpanKind::Superscript | SpanKind::Subscript => return Cow::Borrowed(source),
             SpanKind::Strong => '*',
             SpanKind::Emphasis => self.preferred_emphasis(),
         };
@@ -249,8 +271,12 @@ impl Writer {
             .into_iter()
             .find(|&marker| is_valid(marker))
         {
-            Some(marker) => marker.to_string().repeat(source.len()),
-            None => source.to_owned(),
+            Some('*') if source.len() == 1 => Cow::Borrowed("*"),
+            Some('*') if source.len() == 2 => Cow::Borrowed("**"),
+            Some('_') if source.len() == 1 => Cow::Borrowed("_"),
+            Some('_') if source.len() == 2 => Cow::Borrowed("__"),
+            Some(marker) => Cow::Owned(marker.to_string().repeat(source.len())),
+            None => Cow::Borrowed(source),
         }
     }
 
@@ -263,7 +289,7 @@ impl Writer {
 
     fn last_char(&self) -> Option<char> {
         match self.fragments.last()? {
-            Fragment::Solid { text, .. } => text.chars().last(),
+            Fragment::Solid { text, .. } => text.chars().next_back(),
             _ => Some(' '),
         }
     }
@@ -295,16 +321,16 @@ impl Writer {
     }
 
     /// Writes text whose escapes the parser has removed.
-    fn verbatim(&mut self, text: &str) {
-        let text = if self.style.in_table {
-            text.replace('|', "\\|")
+    fn verbatim(&mut self, text: Cow<'a, str>) {
+        let text = if self.style.in_table && text.contains('|') {
+            Cow::Owned(text.replace('|', "\\|"))
         } else {
-            text.to_owned()
+            text
         };
         self.solid(text, false);
     }
 
-    fn solid(&mut self, text: String, escapable: bool) {
+    fn solid(&mut self, text: Cow<'a, str>, escapable: bool) {
         self.fragments.push(Fragment::Solid { text, escapable });
     }
 }

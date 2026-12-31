@@ -1,5 +1,7 @@
 //! Puts inline content on lines.
 
+use std::borrow::Cow;
+
 use unicode_width::UnicodeWidthStr;
 
 use crate::escape::{
@@ -14,10 +16,10 @@ const INDENT: &str = "    ";
 
 /// A part of the inline content of a block.
 #[derive(Debug)]
-pub(crate) enum Fragment {
+pub(crate) enum Fragment<'a> {
     /// Text that must stay on one line, unless it contains a line break itself.
     Solid {
-        text: String,
+        text: Cow<'a, str>,
         /// True if a backslash can escape the first character.
         escapable: bool,
     },
@@ -41,7 +43,7 @@ fn display_width(text: &str) -> usize {
 }
 
 /// Returns the content on one line. Returns `None` if this is not possible.
-pub(crate) fn single_line(fragments: &[Fragment]) -> Option<String> {
+pub(crate) fn single_line(fragments: &[Fragment<'_>]) -> Option<String> {
     let mut cap = 0;
     for fragment in fragments {
         match fragment {
@@ -80,7 +82,7 @@ pub(crate) fn single_line(fragments: &[Fragment]) -> Option<String> {
 /// `at_line_start` is false if there is other text before the content on its
 /// first line. Then the first line cannot start a different block.
 pub(crate) fn lines(
-    fragments: &[Fragment],
+    fragments: &[Fragment<'_>],
     wrap: Wrap,
     syntax: Syntax,
     at_line_start: bool,
@@ -118,7 +120,7 @@ pub(crate) fn lines(
                     &word_buf
                 } else {
                     index += 1;
-                    text.as_str()
+                    text.as_ref()
                 };
                 let breaks = !layout.line.is_empty()
                     && match wrap {
@@ -178,7 +180,7 @@ pub(crate) fn lines(
 
 /// Returns true if a line break after the first words could change them into a
 /// link definition or a code fence.
-fn is_fragile(fragments: &[Fragment]) -> bool {
+fn is_fragile(fragments: &[Fragment<'_>]) -> bool {
     let is_start = matches!(
         fragments.first(),
         Some(Fragment::Solid { text, .. }) if text.starts_with(['[', '\\', '`'])

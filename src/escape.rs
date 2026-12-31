@@ -198,44 +198,113 @@ pub(crate) fn push_escaped_line_start(output: &mut String, line: &str) {
     output.push_str(tail);
 }
 
+/// Bitmask of active inline delimiter characters (`*`, `_`, `~`, `^`, `` ` ``).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DelimiterSet(u8);
+
+impl DelimiterSet {
+    const STAR: u8 = 1 << 0;
+    const UNDERSCORE: u8 = 1 << 1;
+    const TILDE: u8 = 1 << 2;
+    const CARET: u8 = 1 << 3;
+    const BACKTICK: u8 = 1 << 4;
+
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub(crate) fn insert_emphasis(&mut self) {
+        self.0 |= Self::STAR | Self::UNDERSCORE;
+    }
+
+    #[inline]
+    pub(crate) fn insert_tilde(&mut self) {
+        self.0 |= Self::TILDE;
+    }
+
+    #[inline]
+    pub(crate) fn insert_caret(&mut self) {
+        self.0 |= Self::CARET;
+    }
+
+    #[inline]
+    pub(crate) fn insert_backtick(&mut self) {
+        self.0 |= Self::BACKTICK;
+    }
+
+    #[inline]
+    pub(crate) fn contains_byte(self, byte: u8) -> bool {
+        let bit = match byte {
+            b'*' => Self::STAR,
+            b'_' => Self::UNDERSCORE,
+            b'~' => Self::TILDE,
+            b'^' => Self::CARET,
+            b'`' => Self::BACKTICK,
+            _ => return false,
+        };
+        self.0 & bit != 0
+    }
+
+    #[inline]
+    pub(crate) fn contains(self, c: char) -> bool {
+        c.is_ascii() && self.contains_byte(c as u8)
+    }
+}
+
 /// Escapes each character in `delimiters` that could open or close a span.
 ///
 /// `text` is Markdown source, so existing escapes do not change. `before` and
 /// `after` are the characters next to the text.
 pub(crate) fn escape_delimiters<'a>(
     text: &'a str,
-    delimiters: &str,
+    delimiters: DelimiterSet,
     before: char,
     after: char,
 ) -> Cow<'a, str> {
-    if !text.contains(|c| delimiters.contains(c)) {
+    if delimiters.is_empty() || !text.bytes().any(|b| delimiters.contains_byte(b)) {
         return Cow::Borrowed(text);
     }
     let mut output = String::with_capacity(text.len() + 8);
     let mut previous = before;
     let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        let len = match c {
-            '\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
-            _ if delimiters.contains(c) => rest.len() - rest.trim_start_matches(c).len(),
-            _ => c.len_utf8(),
-        };
-        let (token, tail) = rest.split_at(len);
-        let next = tail.chars().next().unwrap_or(after);
-        let is_between = |test: fn(char) -> bool| test(previous) && test(next);
-        let is_literal = c == '\\'
-            || !delimiters.contains(c)
-            || (c != '`' && is_between(char::is_whitespace))
-            || (c == '_' && is_between(char::is_alphanumeric));
-        if is_literal {
+    while let Some(&first_byte) = rest.as_bytes().first() {
+        if first_byte == b'\\' {
+            let len = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+            let (token, tail) = rest.split_at(len);
             output.push_str(token);
-        } else {
-            for c in token.chars() {
-                output.push('\\');
-                output.push(c);
-            }
+            previous = token.chars().next_back().unwrap_or('\\');
+            rest = tail;
+            continue;
         }
-        previous = token.chars().last().unwrap_or(c);
+        if delimiters.contains_byte(first_byte) {
+            let c = first_byte as char;
+            let len = rest.bytes().take_while(|&b| b == first_byte).count();
+            let (token, tail) = rest.split_at(len);
+            let next = tail.chars().next().unwrap_or(after);
+            let is_between = |test: fn(char) -> bool| test(previous) && test(next);
+            let is_literal = (c != '`' && is_between(char::is_whitespace))
+                || (c == '_' && is_between(char::is_alphanumeric));
+            if is_literal {
+                output.push_str(token);
+            } else {
+                for _ in 0..len {
+                    output.push('\\');
+                    output.push(c);
+                }
+            }
+            previous = c;
+            rest = tail;
+            continue;
+        }
+        let plain_len = rest
+            .bytes()
+            .position(|b| b == b'\\' || delimiters.contains_byte(b))
+            .unwrap_or(rest.len());
+        let (token, tail) = rest.split_at(plain_len);
+        output.push_str(token);
+        previous = token.chars().next_back().unwrap();
         rest = tail;
     }
     Cow::Owned(output)
