@@ -12,6 +12,7 @@ use pulldown_cmark::{
     BlockQuoteKind, CodeBlockKind, CowStr, Event, LinkType, OffsetIter, Options, Parser, Tag,
 };
 
+use crate::document::contains_byte;
 use crate::tree::*;
 use crate::{Error, Syntax};
 
@@ -101,7 +102,7 @@ impl<'a> Events<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn read(&mut self) -> Option<EventAndRange<'a>> {
         if self.is_too_deep {
             return None;
@@ -120,7 +121,7 @@ impl<'a> Events<'a> {
     }
 
     /// Takes the next event.
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<EventAndRange<'a>> {
         if self.lookahead.is_empty() {
             return self.read();
@@ -138,7 +139,7 @@ impl<'a> Events<'a> {
     }
 
     /// Takes the next event if it is inline content in the current node.
-    #[inline]
+    #[inline(always)]
     fn next_inline(&mut self) -> Option<EventAndRange<'a>> {
         let next = self.next();
         match &next {
@@ -153,7 +154,7 @@ impl<'a> Events<'a> {
 
     /// Takes the next event if it is in the current node. If it is not, takes
     /// the end of the node.
-    #[inline]
+    #[inline(always)]
     fn next_child(&mut self) -> Option<EventAndRange<'a>> {
         let next = self.next();
         match &next {
@@ -187,9 +188,19 @@ impl<'a> Builder<'a> {
             .reference_definitions()
             .iter()
             .map(|(label, definition)| {
-                let title = definition.title.as_deref();
-                let kind = link_definition(label, &definition.dest, title);
-                (definition.span.clone(), Some(kind))
+                let range = definition.span.clone();
+                // The usual form is `[label]: destination`.
+                let label_start = range.start + 1;
+                let dest_start = label_start + label.len() + "]: ".len();
+                let kind = BlockKind::LinkDefinition(Box::new(LinkDefinition {
+                    label: match slice_or_copy(text, label_start, label) {
+                        Cow::Borrowed(label) => collapse_whitespace(label),
+                        Cow::Owned(label) => Cow::Owned(collapse_whitespace(&label).into_owned()),
+                    },
+                    dest: slice_or_copy(text, dest_start, &definition.dest),
+                    title: Cow::Owned(definition.title.as_deref().unwrap_or_default().to_owned()),
+                }));
+                (range, Some(kind))
             })
             .collect();
         definitions.sort_unstable_by_key(|(range, _)| range.start);
@@ -480,7 +491,8 @@ impl<'a> Builder<'a> {
             self.push(BlockKind::Cell(content), false);
         }
         self.close(row);
-        if let Some(text) = self.text[cells_end..end].trim().strip_prefix('|') {
+        let after_cells = self.text[cells_end..end].trim().strip_prefix('|');
+        if let Some(text) = after_cells.filter(|text| !text.is_empty()) {
             let mut extra = split_cells(text);
             if extra.last().is_some_and(|cell| cell.is_empty()) {
                 extra.pop();
@@ -537,11 +549,10 @@ impl<'a> Builder<'a> {
         // The range of the previous inline, if it is text that is a part of the
         // input.
         let mut last_text: Option<Range<usize>> = None;
-        let mut next = first;
-        if next.is_none() {
-            next = self.events.next_inline();
-        }
-        while let Some((event, Range { start, end })) = next {
+        let mut first = first;
+        while let Some((event, Range { start, end })) =
+            first.take().or_else(|| self.events.next_inline())
+        {
             let after_gap = is_first || previous_end < start;
             is_first = false;
             previous_end = end;
@@ -589,7 +600,6 @@ impl<'a> Builder<'a> {
                 Event::TaskListMarker(_) | Event::End(_) | Event::Rule => is_text = is_after_text,
             }
             is_after_text = is_text;
-            next = self.events.next_inline();
         }
         previous_end
     }
@@ -721,7 +731,7 @@ impl<'a> Builder<'a> {
     /// `value` is the text from the parser. It can contain that indentation if
     /// `source`, which is the complete node, has more than one line.
     fn multiline(&self, source: &str, value: Cow<'a, str>, delimiter: &str) -> Cow<'a, str> {
-        if !source.contains('\n') {
+        if !contains_byte(source, b'\n') {
             return value;
         }
         Cow::Owned(self.strip_multiline_indent(source, delimiter))
@@ -828,7 +838,11 @@ impl<'a> Builder<'a> {
                 if text[..definition.span.start].trim().is_empty()
                     && text[definition.span.end..].trim().is_empty() =>
             {
-                link_definition(label, &definition.dest, definition.title.as_deref())
+                BlockKind::LinkDefinition(Box::new(LinkDefinition {
+                    label: Cow::Owned(collapse_whitespace(label).into_owned()),
+                    dest: Cow::Owned(definition.dest.to_string()),
+                    title: Cow::Owned(definition.title.as_deref().unwrap_or_default().to_owned()),
+                }))
             }
             _ => BlockKind::Ignored(text.trim_end().to_owned()),
         };
@@ -892,6 +906,15 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Returns the part of `text` at `start` if it is equal to `value`, or a copy of
+/// `value`. A part of the text needs no memory allocation.
+fn slice_or_copy<'a>(text: &'a str, start: usize, value: &str) -> Cow<'a, str> {
+    match text.get(start..start + value.len()) {
+        Some(slice) if slice == value => Cow::Borrowed(slice),
+        _ => Cow::Owned(value.to_owned()),
+    }
+}
+
 /// Converts an index or a count. The tree holds small integers to save memory.
 fn to_u32(value: usize) -> u32 {
     value
@@ -928,19 +951,14 @@ fn is_inline(event: &Event<'_>) -> bool {
     }
 }
 
-fn link_definition(label: &str, dest: &str, title: Option<&str>) -> BlockKind<'static> {
-    BlockKind::LinkDefinition(Box::new(LinkDefinition {
-        label: collapse_whitespace(label).into_owned(),
-        dest: dest.to_owned(),
-        title: title.unwrap_or_default().to_owned(),
-    }))
-}
-
 fn heading_attributes(
     id: Option<&str>,
     classes: &[CowStr],
     attributes: &[(CowStr, Option<CowStr>)],
 ) -> Option<String> {
+    if id.is_none() && classes.is_empty() && attributes.is_empty() {
+        return None;
+    }
     let id = id.map(|id| format!("#{id}"));
     let classes = classes.iter().map(|class| format!(".{class}"));
     let attributes = attributes.iter().map(|(name, value)| match value {
@@ -948,7 +966,7 @@ fn heading_attributes(
         None => name.to_string(),
     });
     let all: Vec<_> = id.into_iter().chain(classes).chain(attributes).collect();
-    (!all.is_empty()).then(|| format!("{{{}}}", all.join(" ")))
+    Some(format!("{{{}}}", all.join(" ")))
 }
 
 fn alert_label(kind: BlockQuoteKind) -> &'static str {

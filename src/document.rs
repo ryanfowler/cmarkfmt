@@ -26,7 +26,7 @@ impl<'a> Document<'a> {
             .find(['\r', '\n'])
             .is_some_and(|at| text[at..].starts_with("\r\n"));
         let needs_newline = !text.is_empty() && !text.ends_with('\n');
-        let (front_matter, body) = if !text.contains('\r') && !needs_newline {
+        let (front_matter, body) = if !contains_byte(text, b'\r') && !needs_newline {
             match front_matter_len(text, syntax) {
                 Some(len) => (
                     Some(Cow::Borrowed(text[..len].trim_end())),
@@ -90,8 +90,18 @@ impl<'a> Document<'a> {
     }
 }
 
+/// Does the same as `text.contains`, but is faster for ordinary text.
+///
+/// The loop for one chunk has no exit, so the compiler can use vector
+/// instructions for it.
+pub(crate) fn contains_byte(text: &str, byte: u8) -> bool {
+    text.as_bytes()
+        .chunks(64)
+        .any(|chunk| chunk.iter().fold(false, |found, &b| found | (b == byte)))
+}
+
 pub(crate) fn normalize_newlines(text: &str) -> Cow<'_, str> {
-    if text.contains('\r') {
+    if contains_byte(text, b'\r') {
         Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
         Cow::Borrowed(text)

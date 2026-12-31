@@ -41,7 +41,7 @@ pub(crate) enum Token<'a> {
     },
     Cell,
     Rule,
-    LinkDefinition(&'a LinkDefinition),
+    LinkDefinition(&'a LinkDefinition<'a>),
     Ignored(&'a str),
     Text(Cow<'a, str>),
     Code(&'a str),

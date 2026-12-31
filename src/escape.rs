@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use pulldown_cmark::Parser;
 
 use crate::Syntax;
+use crate::document::contains_byte;
 use crate::output::Output;
 
 /// The characters that can be a delimiter in one of the syntaxes.
@@ -414,7 +415,7 @@ fn shortest_backtick_fence(text: &str) -> usize {
 /// Returns the length of the shortest fence of `marker` characters that `text`
 /// cannot close.
 pub(crate) fn code_fence_len(text: &str, marker: char) -> usize {
-    if !text.contains(marker) {
+    if !contains_byte(text, marker as u8) {
         return 3;
     }
     let longest = text
