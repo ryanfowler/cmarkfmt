@@ -145,7 +145,9 @@ impl<'a> Events<'a> {
             Some((event, _)) if !is_inline(event) => {}
             _ => return next,
         }
-        self.lookahead.extend(next);
+        if let Some(next) = next {
+            self.lookahead.push_front(next);
+        }
         None
     }
 

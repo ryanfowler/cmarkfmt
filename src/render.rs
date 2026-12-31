@@ -79,7 +79,7 @@ pub(crate) struct DocumentWriter<'a> {
     has_front_matter: bool,
     output: String,
     previous: Option<Previous>,
-    /// Memory for temporary text.
+    /// Memory that each [`LineWriter`] uses for the current word.
     buffer: String,
 }
 

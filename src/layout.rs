@@ -152,7 +152,7 @@ impl<'o> LineWriter<'o> {
     }
 
     /// Adds text that a backslash cannot escape, and that can contain line
-    /// breaks.
+    /// breaks. The text must not be empty.
     pub(crate) fn verbatim(&mut self, text: &str) {
         let has_line_break = text.contains('\n');
         self.text(false);
