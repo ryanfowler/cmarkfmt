@@ -138,18 +138,10 @@ impl<'a> Events<'a> {
         self.lookahead.get(index)
     }
 
-    /// Takes the next event if it is inline content in the current node.
-    #[inline(always)]
-    fn next_inline(&mut self) -> Option<EventAndRange<'a>> {
-        let next = self.next();
-        match &next {
-            Some((event, _)) if !is_inline(event) => {}
-            _ => return next,
-        }
-        if let Some(next) = next {
-            self.lookahead.push_front(next);
-        }
-        None
+    /// Puts an event back at the front of the stream.
+    #[inline]
+    fn unread(&mut self, event: EventAndRange<'a>) {
+        self.lookahead.push_front(event);
     }
 
     /// Takes the next event if it is in the current node. If it is not, takes
@@ -501,12 +493,12 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Converts all children of a node that has only inline content. Also
-    /// returns the end of the last child, or `start` if there are no children.
+    /// Converts all children of a node that has only inline content, consuming
+    /// the closing `Event::End`. Also returns the end of the last child, or
+    /// `start` if there are no children.
     fn children(&mut self, start: usize) -> (Content, usize) {
         let first = self.tree.inlines.len();
-        let end = self.inline_siblings(None, start);
-        self.events.next();
+        let end = self.inline_siblings::<true>(None, start);
         (self.content_from(first), end)
     }
 
@@ -516,7 +508,7 @@ impl<'a> Builder<'a> {
     fn inlines(&mut self, first: EventAndRange<'a>) -> (Content, usize) {
         let first_index = self.tree.inlines.len();
         let start = first.1.start;
-        let end = self.inline_siblings(Some(first), start);
+        let end = self.inline_siblings::<false>(Some(first), start);
         let content = self.content_from(first_index);
         let is_collapsed = matches!(
             siblings(self.tree.content(content)).last(),
@@ -540,66 +532,96 @@ impl<'a> Builder<'a> {
     }
 
     /// Adds `first` and the next inline events, up to a block or the end of the
-    /// current node. Returns the end of the last one, or `start` if there are
-    /// none.
-    fn inline_siblings(&mut self, first: Option<EventAndRange<'a>>, start: usize) -> usize {
+    /// current node. If `CONSUME_END` is true, consumes the closing `Event::End`
+    /// directly without pushing it to lookahead. Returns the end of the last
+    /// inline, or `start` if there are none.
+    fn inline_siblings<const CONSUME_END: bool>(
+        &mut self,
+        mut first: Option<EventAndRange<'a>>,
+        start: usize,
+    ) -> usize {
         let mut previous_end = start;
         let mut is_first = true;
         let mut is_after_text = false;
         // The range of the previous inline, if it is text that is a part of the
         // input.
         let mut last_text: Option<Range<usize>> = None;
-        let mut first = first;
-        while let Some((event, Range { start, end })) =
-            first.take().or_else(|| self.events.next_inline())
-        {
-            let after_gap = is_first || previous_end < start;
-            is_first = false;
-            previous_end = end;
-            let source = &self.text[start..end];
-            // Each arm adds its own node, because a common variable for the node
-            // makes this loop slower.
-            let inlines = &mut self.tree.inlines;
-            let mut is_text = false;
+        loop {
+            let next = if !CONSUME_END && first.is_some() {
+                first.take()
+            } else {
+                self.events.next()
+            };
+            let Some((event, Range { start, end })) = next else {
+                break;
+            };
             match event {
-                Event::Text(value) => {
-                    let start = self.source_start(after_gap, start);
-                    self.text(start..end, value, is_after_text, &mut last_text);
-                    is_text = true;
+                Event::End(tag) => {
+                    if !CONSUME_END {
+                        self.events.unread((Event::End(tag), start..end));
+                    }
+                    break;
                 }
-                Event::Code(text) => {
-                    let fence_len = source.len() - source.trim_start_matches('`').len();
-                    inlines.push(Inline::Code {
-                        text: cow_str(text),
-                        fence_len: to_u32(fence_len),
-                    });
+                Event::Rule => {
+                    self.events.unread((Event::Rule, start..end));
+                    break;
                 }
-                Event::SoftBreak => inlines.push(Inline::SoftBreak),
-                Event::HardBreak => inlines.push(Inline::HardBreak {
-                    after_space: self.text[start..].starts_with(' '),
-                }),
-                Event::Start(tag) => self.inline_container(tag, start..end),
-                Event::InlineMath(text) => {
-                    let display = false;
-                    let text = self.multiline(source, cow_str(text), "$");
-                    self.tree.inlines.push(Inline::Math { display, text });
+                Event::Start(tag) if !is_inline_tag(&tag) => {
+                    self.events.unread((Event::Start(tag), start..end));
+                    break;
                 }
-                Event::DisplayMath(text) => {
-                    let display = true;
-                    let text = self.multiline(source, cow_str(text), "$$");
-                    self.tree.inlines.push(Inline::Math { display, text });
+                event => {
+                    let after_gap = is_first || previous_end < start;
+                    is_first = false;
+                    previous_end = end;
+                    let source = &self.text[start..end];
+                    // Each arm adds its own node, because a common variable for
+                    // the node makes this loop slower.
+                    let inlines = &mut self.tree.inlines;
+                    let mut is_text = false;
+                    match event {
+                        Event::Text(value) => {
+                            let start = self.source_start(after_gap, start);
+                            self.text(start..end, value, is_after_text, &mut last_text);
+                            is_text = true;
+                        }
+                        Event::Code(text) => {
+                            let fence_len = source.len() - source.trim_start_matches('`').len();
+                            inlines.push(Inline::Code {
+                                text: cow_str(text),
+                                fence_len: to_u32(fence_len),
+                            });
+                        }
+                        Event::SoftBreak => inlines.push(Inline::SoftBreak),
+                        Event::HardBreak => inlines.push(Inline::HardBreak {
+                            after_space: self.text[start..].starts_with(' '),
+                        }),
+                        Event::Start(tag) => self.inline_container(tag, start..end),
+                        Event::InlineMath(text) => {
+                            let display = false;
+                            let text = self.multiline(source, cow_str(text), "$");
+                            self.tree.inlines.push(Inline::Math { display, text });
+                        }
+                        Event::DisplayMath(text) => {
+                            let display = true;
+                            let text = self.multiline(source, cow_str(text), "$$");
+                            self.tree.inlines.push(Inline::Math { display, text });
+                        }
+                        Event::Html(html) | Event::InlineHtml(html) => {
+                            let html = self.multiline(source, cow_str(html), "");
+                            self.tree.inlines.push(Inline::Html(html));
+                        }
+                        Event::FootnoteReference(label) => {
+                            inlines.push(Inline::FootnoteReference(cow_str(label)));
+                        }
+                        // `item` reads the checkbox. The other events are handled above.
+                        Event::TaskListMarker(_) | Event::End(_) | Event::Rule => {
+                            is_text = is_after_text;
+                        }
+                    }
+                    is_after_text = is_text;
                 }
-                Event::Html(html) | Event::InlineHtml(html) => {
-                    let html = self.multiline(source, cow_str(html), "");
-                    self.tree.inlines.push(Inline::Html(html));
-                }
-                Event::FootnoteReference(label) => {
-                    inlines.push(Inline::FootnoteReference(cow_str(label)));
-                }
-                // `item` reads the checkbox. The other events cannot occur here.
-                Event::TaskListMarker(_) | Event::End(_) | Event::Rule => is_text = is_after_text,
             }
-            is_after_text = is_text;
         }
         previous_end
     }
@@ -793,7 +815,7 @@ impl<'a> Builder<'a> {
         let mut position = range.start;
         while position < range.end {
             let rest = &self.text[position..range.end];
-            let Some(len) = rest.bytes().position(|byte| !is_prefix(byte.into())) else {
+            let Some(len) = rest.bytes().position(|byte| !is_prefix_byte(byte)) else {
                 return;
             };
             position += len;
@@ -862,7 +884,7 @@ impl<'a> Builder<'a> {
         let mut before = self.text.as_bytes()[..position].iter().rev();
         before.any(|&byte| byte == b'\n')
             && before
-                .find(|byte| !PREFIX.contains(&char::from(**byte)))
+                .find(|&&byte| !matches!(byte, b' ' | b'\t' | b'>'))
                 .is_none_or(|&byte| byte == b'\n')
     }
 
@@ -886,7 +908,12 @@ impl<'a> Builder<'a> {
                 Event::Text(text) => text,
                 _ => continue,
             };
-            let is_input = self.text.as_bytes()[range.clone()] == *text.as_bytes();
+            let is_input = matches!(
+                text,
+                CowStr::Borrowed(s)
+                    if s.len() == range.len()
+                        && std::ptr::eq(s.as_ptr(), self.text.as_bytes()[range.start..].as_ptr())
+            ) || self.text.as_bytes()[range.clone()] == *text.as_bytes();
             match &mut position {
                 _ if output.is_empty() => {
                     output = cow_str(text);
@@ -934,18 +961,29 @@ fn is_prefix(c: char) -> bool {
     c == '\n' || PREFIX.contains(&c)
 }
 
+/// Returns true for an ASCII byte that can occur between two blocks.
+#[inline]
+fn is_prefix_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'>' | b'\n')
+}
+
+#[inline]
+fn is_inline_tag(tag: &Tag<'_>) -> bool {
+    matches!(
+        tag,
+        Tag::Emphasis
+            | Tag::Strong
+            | Tag::Strikethrough
+            | Tag::Superscript
+            | Tag::Subscript
+            | Tag::Link { .. }
+            | Tag::Image { .. }
+    )
+}
+
 fn is_inline(event: &Event<'_>) -> bool {
     match event {
-        Event::Start(tag) => matches!(
-            tag,
-            Tag::Emphasis
-                | Tag::Strong
-                | Tag::Strikethrough
-                | Tag::Superscript
-                | Tag::Subscript
-                | Tag::Link { .. }
-                | Tag::Image { .. }
-        ),
+        Event::Start(tag) => is_inline_tag(tag),
         Event::End(_) | Event::Rule => false,
         _ => true,
     }
