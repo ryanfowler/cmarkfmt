@@ -307,7 +307,7 @@ impl<'a> Writer<'a, '_> {
                 && let Some(rem) = self.lines.remaining_width()
                 && rem > 0
             {
-                let limit = (i + rem).min(bytes.len() - 1);
+                let limit = i.saturating_add(rem).min(bytes.len() - 1);
                 if limit > i
                     && let Some(rel) = bytes[i..=limit].iter().rposition(|&b| b == b' ')
                     && rel > 0

@@ -147,7 +147,9 @@ impl<'o> LineWriter<'o> {
         if self.is_line_complete || self.line_start == self.output.text.len() {
             return None;
         }
-        max_width.checked_sub(self.width + 2)
+        self.width
+            .checked_add(2)
+            .and_then(|needed| max_width.checked_sub(needed))
     }
 
     /// Appends a pre-validated chunk of printable-ASCII words separated by
@@ -156,6 +158,7 @@ impl<'o> LineWriter<'o> {
     #[inline]
     pub(crate) fn push_ascii_chunk_and_space(&mut self, chunk: &str, escapable: bool) {
         debug_assert!(self.last != Last::Text);
+        debug_assert!(!self.is_buffered && !self.word_has_newline);
         debug_assert!(!self.is_line_complete && self.line_start < self.output.text.len());
         debug_assert!(!chunk.is_empty());
         debug_assert!(is_ascii_printable(chunk));
