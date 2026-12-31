@@ -120,34 +120,18 @@ impl<'a> Sink<'a> for CollectSink<'a> {
     /// Adds text. A run of whitespace is the same as one space.
     fn text(&mut self, value: &'a str) {
         if let Some(Token::Text(existing)) = self.0.last_mut() {
-            if value.is_empty()
-                || (existing.ends_with(' ')
-                    && value.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')))
-            {
-                return;
-            }
-            push_collapsed(existing.to_mut(), value);
-            return;
+            append_text(existing, value);
+        } else {
+            self.0.push(Token::Text(collapsed_text(value)));
         }
-        if has_single_spaces(value) {
-            self.0.push(Token::Text(Cow::Borrowed(value)));
-            return;
-        }
-        let mut owned = String::with_capacity(value.len());
-        push_collapsed(&mut owned, value);
-        self.0.push(Token::Text(Cow::Owned(owned)));
     }
 
     /// Removes a space at the end of a line.
     fn trim_space(&mut self) {
-        if let Some(Token::Text(text)) = self.0.last_mut() {
-            match text {
-                Cow::Borrowed(s) => *s = s.trim_end_matches(' '),
-                Cow::Owned(s) => s.truncate(s.trim_end_matches(' ').len()),
-            }
-            if text.is_empty() {
-                self.0.pop();
-            }
+        if let Some(Token::Text(text)) = self.0.last_mut()
+            && trim_trailing_space(text)
+        {
+            self.0.pop();
         }
     }
 }
@@ -193,35 +177,46 @@ impl<'a> Sink<'a> for MatchSink<'a, '_> {
 
     fn text(&mut self, value: &'a str) {
         if let Some(existing) = &mut self.pending_text {
-            if value.is_empty()
-                || (existing.ends_with(' ')
-                    && value.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')))
-            {
-                return;
-            }
-            push_collapsed(existing.to_mut(), value);
-            return;
+            append_text(existing, value);
+        } else {
+            self.pending_text = Some(collapsed_text(value));
         }
-        if has_single_spaces(value) {
-            self.pending_text = Some(Cow::Borrowed(value));
-            return;
-        }
-        let mut owned = String::with_capacity(value.len());
-        push_collapsed(&mut owned, value);
-        self.pending_text = Some(Cow::Owned(owned));
     }
 
     fn trim_space(&mut self) {
-        if let Some(text) = &mut self.pending_text {
-            match text {
-                Cow::Borrowed(s) => *s = s.trim_end_matches(' '),
-                Cow::Owned(s) => s.truncate(s.trim_end_matches(' ').len()),
-            }
-            if text.is_empty() {
-                self.pending_text = None;
-            }
+        if let Some(text) = &mut self.pending_text
+            && trim_trailing_space(text)
+        {
+            self.pending_text = None;
         }
     }
+}
+
+fn collapsed_text(value: &str) -> Cow<'_, str> {
+    if has_single_spaces(value) {
+        return Cow::Borrowed(value);
+    }
+    let mut owned = String::with_capacity(value.len());
+    push_collapsed(&mut owned, value);
+    Cow::Owned(owned)
+}
+
+fn append_text(existing: &mut Cow<'_, str>, value: &str) {
+    if value.is_empty()
+        || (existing.ends_with(' ') && value.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')))
+    {
+        return;
+    }
+    push_collapsed(existing.to_mut(), value);
+}
+
+/// Removes trailing `' '` bytes from `text`. Returns true if `text` is now empty.
+fn trim_trailing_space(text: &mut Cow<'_, str>) -> bool {
+    match text {
+        Cow::Borrowed(s) => *s = s.trim_end_matches(' '),
+        Cow::Owned(s) => s.truncate(s.trim_end_matches(' ').len()),
+    }
+    text.is_empty()
 }
 
 struct Writer<'a, S> {

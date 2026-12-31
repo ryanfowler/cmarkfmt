@@ -299,6 +299,7 @@ impl Formatter {
 
     /// Renders `tree` until the output has the same meaning and is stable.
     fn render_verified(&self, document: &Document<'_>, tree: &Tree<'_>) -> Result<String, Error> {
+        let mut first_output = None;
         // Fast path: if the first pass produces the exact normalized input (and
         // no code formatter modified `tree`), re-parsing and re-rendering would
         // yield the same tree and output.
@@ -307,40 +308,11 @@ impl Formatter {
             if output == document.body.as_ref() {
                 return Ok(output);
             }
-            let meaning = semantics::tokens(tree, self.wrap);
-            let actual = Document::new(&output, self.syntax);
-            if actual.front_matter == document.front_matter
-                && let Ok(next_tree) = parse::parse(&actual.body, self.syntax, true)
-                && semantics::matches(&next_tree, self.wrap, &meaning)
-            {
-                return self.render_verified_passes(
-                    document,
-                    &next_tree,
-                    &meaning,
-                    &output,
-                    MAX_PASSES - 1,
-                );
-            }
-            // Fall back to `keep_markers = true` on pass 1.
-            let output = self.render(document, tree, true);
-            let actual = Document::new(&output, self.syntax);
-            if actual.front_matter == document.front_matter
-                && let Ok(next_tree) = parse::parse(&actual.body, self.syntax, true)
-                && semantics::matches(&next_tree, self.wrap, &meaning)
-            {
-                return self.render_verified_passes(
-                    document,
-                    &next_tree,
-                    &meaning,
-                    &output,
-                    MAX_PASSES - 1,
-                );
-            }
-            return Err(Error::MeaningChanged);
+            first_output = Some(output);
         }
         let meaning = semantics::tokens(tree, self.wrap);
         // The second pass is usually the last.
-        self.render_verified_passes(document, tree, &meaning, "", MAX_PASSES)
+        self.render_verified_passes(document, tree, &meaning, None, first_output, MAX_PASSES)
     }
 
     /// Renders `tree` up to `remaining` passes until the output has the same
@@ -350,7 +322,8 @@ impl Formatter {
         document: &Document<'_>,
         tree: &Tree<'_>,
         meaning: &[Token<'_>],
-        previous: &str,
+        previous: Option<&str>,
+        mut first_output: Option<String>,
         remaining: usize,
     ) -> Result<String, Error> {
         if remaining == 0 {
@@ -359,8 +332,10 @@ impl Formatter {
         // Normalized emphasis markers fail in some unusual combinations. The
         // markers of the input are always valid, so use them as a fallback.
         for keep_markers in [false, true] {
-            let output = self.render(document, tree, keep_markers);
-            if output == previous {
+            let output = first_output
+                .take()
+                .unwrap_or_else(|| self.render(document, tree, keep_markers));
+            if previous == Some(output.as_str()) {
                 return Ok(output);
             }
             let actual = Document::new(&output, self.syntax);
@@ -372,7 +347,8 @@ impl Formatter {
                     document,
                     &next_tree,
                     meaning,
-                    &output,
+                    Some(&output),
+                    None,
                     remaining - 1,
                 );
             }
