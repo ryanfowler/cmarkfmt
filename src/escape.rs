@@ -365,6 +365,35 @@ impl TextSurvey {
     }
 }
 
+/// Returns true if `text` contains only printable ASCII (`0x20..=0x7e`) and
+/// has no adjacent spaces.
+#[inline]
+pub(crate) fn is_single_spaced_ascii(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return true;
+    };
+    if !(0x20..=0x7e).contains(&last) {
+        return false;
+    }
+    let end = bytes.len() - 1;
+    let mut i = 0;
+    while i < end {
+        let chunk_end = (i + 64).min(end);
+        let ok = bytes[i..chunk_end]
+            .iter()
+            .zip(&bytes[i + 1..chunk_end + 1])
+            .fold(true, |ok, (&a, &b)| {
+                ok & (0x20..=0x7e).contains(&a) & !((a == b' ') & (b == b' '))
+            });
+        if !ok {
+            return false;
+        }
+        i = chunk_end;
+    }
+    true
+}
+
 /// Returns true if `text` has no tabs, no newlines, and no adjacent spaces.
 #[inline]
 pub(crate) fn has_single_spaces(text: &str) -> bool {
