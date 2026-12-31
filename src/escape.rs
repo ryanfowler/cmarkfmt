@@ -123,8 +123,20 @@ pub(crate) fn interrupts_paragraph(line: &str, syntax: Syntax) -> bool {
     // a paragraph; reject them before trimming trailing whitespace.
     if !matches!(
         first,
-        b'#' | b'>' | b'-' | b'+' | b'*' | b'_' | b'0'
-            ..=b'9' | b'`' | b'~' | b'<' | b'[' | b':' | b'=' | b'|'
+        b'0'..=b'9'
+            | b'#'
+            | b'>'
+            | b'-'
+            | b'+'
+            | b'*'
+            | b'_'
+            | b'`'
+            | b'~'
+            | b'<'
+            | b'['
+            | b':'
+            | b'='
+            | b'|'
     ) {
         return false;
     }

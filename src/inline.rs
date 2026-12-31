@@ -285,7 +285,7 @@ impl<'a> Writer<'a, '_> {
                     push_collapsed_spaces(out, inner);
                 }
             }
-            if end < bytes.len() && start < bytes.len() {
+            if end < bytes.len() {
                 self.lines.space();
             }
             return;
@@ -310,7 +310,7 @@ impl<'a> Writer<'a, '_> {
             let word = &text[start..i];
             if i < bytes.len() {
                 if !self.lines.in_word() {
-                    let word_width = if ascii || !self.lines.needs_words() {
+                    let word_width = if ascii {
                         word.len()
                     } else {
                         display_width(word)
