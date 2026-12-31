@@ -13,12 +13,12 @@ use crate::{Syntax, Wrap};
 const INDENT: &str = "    ";
 
 /// Returns the display width of `text`, using a fast path for printable ASCII.
+#[inline]
 pub(crate) fn display_width(text: &str) -> usize {
-    let is_ascii_printable = text.as_bytes().chunks(64).all(|chunk| {
-        chunk
-            .iter()
-            .fold(true, |ok, &b| ok & (0x20..=0x7e).contains(&b))
-    });
+    let is_ascii_printable = text
+        .as_bytes()
+        .iter()
+        .fold(true, |ok, &b| ok & (0x20..=0x7e).contains(&b));
     if is_ascii_printable {
         text.len()
     } else {
@@ -134,18 +134,35 @@ impl<'o> LineWriter<'o> {
 
     /// Appends a complete word that contains no line breaks, followed by a
     /// space. The caller must ensure there is no word already in progress.
-    pub(crate) fn push_word_and_space(&mut self, word: &str, escapable: bool) {
+    /// `word_width` must equal `display_width(word)` when `needs_words()` is
+    /// true.
+    #[inline]
+    pub(crate) fn push_word_and_space(&mut self, word: &str, word_width: usize, escapable: bool) {
         debug_assert!(self.last != Last::Text);
         debug_assert!(!word.is_empty());
         debug_assert!(!word.contains('\n'));
         debug_assert!(!self.is_buffered && !self.word_has_newline);
-        self.word_escapable = escapable;
-        if self.needs_words() {
-            let word_width = display_width(word);
+        if let Wrap::Width(max_width) = self.wrap {
+            debug_assert_eq!(word_width, display_width(word));
+            if !self.is_line_complete && self.line_start < self.output.text.len() {
+                let needed = self.width + 1 + word_width;
+                if needed < max_width {
+                    self.output.text.push(' ');
+                    self.output.text.push_str(word);
+                    self.width = needed;
+                    self.word_escapable = escapable;
+                    self.break_pending = false;
+                    self.last_text_escapable = Some(escapable);
+                    self.last = Last::Space;
+                    return;
+                }
+            }
+            self.word_escapable = escapable;
             self.start_word(self.is_too_wide(word, word_width));
             self.output.text.push_str(word);
             self.width += word_width;
         } else {
+            self.word_escapable = escapable;
             self.start_word(self.break_pending && self.wrap == Wrap::Preserve);
             self.output.text.push_str(word);
         }

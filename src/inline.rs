@@ -9,7 +9,7 @@ use crate::escape::{
     DELIMITERS, DelimiterSet, TextSurvey, escape_delimiters, has_single_spaces, push_code_span,
     push_link_target,
 };
-use crate::layout::LineWriter;
+use crate::layout::{LineWriter, display_width};
 use crate::tree::{Inline, Link, Node, SpanKind, siblings};
 
 #[derive(Clone, Copy)]
@@ -276,13 +276,20 @@ impl<'a> Writer<'a, '_> {
                 continue;
             }
             let start = i;
+            let mut ascii = true;
             while i < bytes.len() && !is_ws(bytes[i]) {
+                ascii &= (0x20..=0x7e).contains(&bytes[i]);
                 i += 1;
             }
             let word = &text[start..i];
             if i < bytes.len() {
                 if !self.lines.in_word() {
-                    self.lines.push_word_and_space(word, true);
+                    let word_width = if ascii || !self.lines.needs_words() {
+                        word.len()
+                    } else {
+                        display_width(word)
+                    };
+                    self.lines.push_word_and_space(word, word_width, true);
                 } else {
                     self.lines.text(true).push_str(word);
                     self.lines.space();
