@@ -269,7 +269,11 @@ impl Formatter {
             bullet: self.bullet,
             keep_markers,
         };
-        document.with_body(renderer.document(blocks, document.has_front_matter()))
+        document.with_body(renderer.document(
+            blocks,
+            document.has_front_matter(),
+            document.body.len(),
+        ))
     }
 
     /// Renders `blocks` until the output has the same meaning and is stable.

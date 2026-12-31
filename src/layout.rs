@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 use crate::escape::{
-    escape_link_definition, has_definition_label, interrupts_paragraph,
+    escape_link_definition_at, has_definition_label, interrupts_paragraph,
     interrupts_paragraph_with_x, push_escaped_line_start, starts_block, starts_block_with_x,
 };
 
@@ -34,7 +34,7 @@ pub(crate) enum Fragment<'a> {
 
 /// Returns the display width of `text`, using a fast path for printable ASCII.
 #[inline]
-fn display_width(text: &str) -> usize {
+pub(crate) fn display_width(text: &str) -> usize {
     if text.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
         text.len()
     } else {
@@ -42,27 +42,29 @@ fn display_width(text: &str) -> usize {
     }
 }
 
-/// Returns the content on one line. Returns `None` if this is not possible.
-pub(crate) fn single_line(fragments: &[Fragment<'_>]) -> Option<String> {
+/// Appends the content on one line to `output`. Returns `false` if this is not
+/// possible (leaving `output` unchanged).
+pub(crate) fn single_line_into(output: &mut String, fragments: &[Fragment<'_>]) -> bool {
     let mut cap = 0;
     for fragment in fragments {
         match fragment {
-            Fragment::HardBreak { .. } => return None,
+            Fragment::HardBreak { .. } => return false,
             Fragment::Solid { text, .. } => {
                 if text.contains('\n') {
-                    return None;
+                    return false;
                 }
                 cap += text.len();
             }
             Fragment::Space | Fragment::SoftBreak => cap += 1,
         }
     }
-    let mut output = String::with_capacity(cap);
+    output.reserve(cap);
+    let start = output.len();
     let mut need_space = false;
     for fragment in fragments {
         match fragment {
             Fragment::Solid { text, .. } => {
-                if need_space && !output.is_empty() {
+                if need_space && output.len() > start {
                     output.push(' ');
                 }
                 need_space = false;
@@ -74,26 +76,29 @@ pub(crate) fn single_line(fragments: &[Fragment<'_>]) -> Option<String> {
             Fragment::HardBreak { .. } => unreachable!(),
         }
     }
-    Some(output)
+    true
 }
 
-/// Returns the content as the lines of a paragraph.
+/// Appends the content as the lines of a paragraph to `output`.
 ///
 /// `at_line_start` is false if there is other text before the content on its
 /// first line. Then the first line cannot start a different block.
-pub(crate) fn lines(
+pub(crate) fn lines_into(
+    output: &mut String,
     fragments: &[Fragment<'_>],
     wrap: Wrap,
     syntax: Syntax,
     at_line_start: bool,
-) -> String {
+) {
     // A new line break could change this text into a link definition or a fence.
     let wrap = match wrap {
         Wrap::Width(_) if at_line_start && is_fragile(fragments) => Wrap::Preserve,
         _ => wrap,
     };
+    let output_start = output.len();
     let mut layout = Layout {
-        output: String::new(),
+        output,
+        output_start,
         line: String::new(),
         current_width: 0,
         track_width: matches!(wrap, Wrap::Width(_)),
@@ -173,9 +178,8 @@ pub(crate) fn lines(
     }
     layout.end_line();
     if at_line_start {
-        escape_link_definition(&mut layout.output);
+        escape_link_definition_at(layout.output, output_start);
     }
-    layout.output
 }
 
 /// Returns true if a line break after the first words could change them into a
@@ -199,9 +203,11 @@ fn is_fragile(fragments: &[Fragment<'_>]) -> bool {
     start.starts_with("```") || has_definition_label(start)
 }
 
-struct Layout {
+struct Layout<'a> {
     /// The complete lines.
-    output: String,
+    output: &'a mut String,
+    /// Byte offset in `output` where this paragraph starts.
+    output_start: usize,
     line: String,
     /// Display width of the portion of `line` after its last `\n`.
     current_width: usize,
@@ -214,7 +220,13 @@ struct Layout {
     at_line_start: bool,
 }
 
-impl Layout {
+impl Layout<'_> {
+    /// Returns true if no complete line has been written to `output` yet.
+    #[inline]
+    fn is_first_line(&self) -> bool {
+        self.output.len() == self.output_start
+    }
+
     /// Returns the width of the line before the next word. This includes the
     /// escape that the line needs with that word.
     fn line_width(&self) -> usize {
@@ -224,7 +236,7 @@ impl Layout {
 
     /// Returns true if `line` would not be a part of the paragraph.
     fn is_block_start(&self, line: &str) -> bool {
-        if self.output.is_empty() {
+        if self.is_first_line() {
             self.at_line_start && starts_block(line, self.syntax)
         } else {
             interrupts_paragraph(line, self.syntax)
@@ -234,7 +246,7 @@ impl Layout {
     /// Returns true if `format!("{} x", self.line)` would not be a part of the
     /// paragraph.
     fn is_block_start_with_x(&self) -> bool {
-        if self.output.is_empty() {
+        if self.is_first_line() {
             self.at_line_start && starts_block_with_x(&self.line, self.syntax)
         } else {
             interrupts_paragraph_with_x(&self.line, self.syntax)
@@ -267,7 +279,7 @@ impl Layout {
 
     /// Returns true if the first line could become an HTML block.
     fn is_html_tag(&self) -> bool {
-        self.output.is_empty() && self.line.starts_with('<') && self.line.ends_with('>')
+        self.is_first_line() && self.line.starts_with('<') && self.line.ends_with('>')
     }
 
     /// Escapes a backslash at the end of the line. Without the escape, it would
@@ -285,14 +297,14 @@ impl Layout {
             return;
         }
         let is_block_start = self.is_block_start(&self.line);
-        let is_first = self.output.is_empty();
+        let is_first = self.is_first_line();
         if !is_first {
             self.output.push('\n');
         }
         // A backslash has no effect if backticks close a code span.
         let can_escape = self.line_escapable && (is_first || !self.line.starts_with('`'));
         if is_block_start && can_escape {
-            push_escaped_line_start(&mut self.output, &self.line);
+            push_escaped_line_start(self.output, &self.line);
         } else {
             if is_block_start && !is_first {
                 self.output.push_str(INDENT);

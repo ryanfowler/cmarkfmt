@@ -73,10 +73,12 @@ pub(crate) fn has_definition_label(text: &str) -> bool {
     })
 }
 
-/// Escapes the colon of a paragraph that would be a link definition.
+/// Escapes the colon of a paragraph at `output[start..]` that would be a link
+/// definition.
 ///
 /// The label can be a link, so an escape of the bracket is not always possible.
-pub(crate) fn escape_link_definition(paragraph: &mut String) {
+pub(crate) fn escape_link_definition_at(output: &mut String, start: usize) {
+    let paragraph = &output[start..];
     let Some(len) = label_len(paragraph) else {
         return;
     };
@@ -86,7 +88,7 @@ pub(crate) fn escape_link_definition(paragraph: &mut String) {
             .iter()
             .any(|(_, definition)| definition.span.start == 0)
     {
-        paragraph.insert(len, '\\');
+        output.insert(start + len, '\\');
     }
 }
 
@@ -365,8 +367,9 @@ fn shortest_backtick_fence(text: &str) -> usize {
     }
 }
 
-/// Returns the shortest fence of `marker` characters that `text` cannot close.
-pub(crate) fn code_fence(text: &str, marker: char) -> String {
+/// Returns the length of the shortest fence of `marker` characters that `text`
+/// cannot close.
+pub(crate) fn code_fence_len(text: &str, marker: char) -> usize {
     let longest = text
         .lines()
         .map(|line| {
@@ -375,12 +378,12 @@ pub(crate) fn code_fence(text: &str, marker: char) -> String {
         })
         .max()
         .unwrap_or(0);
-    marker.to_string().repeat(3.max(longest + 1))
+    3.max(longest + 1)
 }
 
-/// Returns the destination and the title of a link.
-pub(crate) fn link_target(dest: &str, title: &str) -> String {
-    let mut output = destination(dest);
+/// Appends the destination and the title of a link to `output`.
+pub(crate) fn push_link_target(output: &mut String, dest: &str, title: &str) {
+    push_destination(output, dest);
     if !title.is_empty() {
         let quote = if title.contains('"') && !title.contains('\'') {
             '\''
@@ -389,22 +392,19 @@ pub(crate) fn link_target(dest: &str, title: &str) -> String {
         };
         output.push(' ');
         output.push(quote);
-        push_escaped(&mut output, title, &[quote]);
+        push_escaped(output, title, &[quote]);
         output.push(quote);
     }
-    output
 }
 
-fn destination(dest: &str) -> String {
-    let mut output = String::with_capacity(dest.len() + 2);
+fn push_destination(output: &mut String, dest: &str) {
     if can_be_bare(dest) {
-        push_escaped(&mut output, dest, &[]);
+        push_escaped(output, dest, &[]);
     } else {
         output.push('<');
-        push_escaped(&mut output, dest, &['<', '>']);
+        push_escaped(output, dest, &['<', '>']);
         output.push('>');
     }
-    output
 }
 
 fn can_be_bare(dest: &str) -> bool {
