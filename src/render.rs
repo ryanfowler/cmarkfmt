@@ -174,8 +174,8 @@ impl Renderer {
 
     /// Renders the block after `previous`.
     ///
-    /// If `previous` is a list, `list_marker` is its marker. This function
-    /// replaces it with the marker of `block`.
+    /// `list_marker` is the marker of `previous`, or `None` if `previous` is not
+    /// a list. This function changes it to the same information for `block`.
     fn block_into<'a>(
         &self,
         block: &'a Block<'a>,

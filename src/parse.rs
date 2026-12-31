@@ -536,6 +536,7 @@ impl<'a> Builder<'a> {
                     after_space: self.text[start..].starts_with(' '),
                 },
                 Event::Start(tag) => self.inline_container(tag, start..end),
+                // `item` reads the checkbox. The other events cannot occur here.
                 Event::Text(_) | Event::End(_) | Event::Rule | Event::TaskListMarker(_) => continue,
             });
         }
