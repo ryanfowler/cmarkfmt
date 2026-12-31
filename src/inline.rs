@@ -6,8 +6,8 @@ use pulldown_cmark::LinkType;
 
 use crate::Emphasis;
 use crate::escape::{
-    DELIMITERS, DelimiterSet, TextSurvey, escape_delimiters, has_single_spaces, push_code_span,
-    push_link_target,
+    DELIMITERS, DelimiterSet, TextSurvey, escape_delimiters, has_single_spaces,
+    is_single_spaced_ascii, push_code_span, push_link_target,
 };
 use crate::layout::{LineWriter, display_width};
 use crate::tree::{Inline, Link, Node, SpanKind, siblings};
@@ -291,6 +291,7 @@ impl<'a> Writer<'a, '_> {
             return;
         }
         let bytes = text.as_bytes();
+        let single_spaced_ascii = bytes.len() >= 16 && is_single_spaced_ascii(&text);
         let mut i = 0;
         while i < bytes.len() {
             if is_ws(bytes[i]) {
@@ -300,6 +301,22 @@ impl<'a> Writer<'a, '_> {
                     i += 1;
                 }
                 continue;
+            }
+            if single_spaced_ascii
+                && !self.lines.in_word()
+                && let Some(rem) = self.lines.remaining_width()
+                && rem > 0
+            {
+                let limit = (i + rem).min(bytes.len() - 1);
+                if limit > i
+                    && let Some(rel) = bytes[i..=limit].iter().rposition(|&b| b == b' ')
+                    && rel > 0
+                {
+                    let sp = i + rel;
+                    self.lines.push_ascii_chunk_and_space(&text[i..sp], true);
+                    i = sp + 1;
+                    continue;
+                }
             }
             let start = i;
             let mut ascii = true;

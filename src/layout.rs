@@ -136,6 +136,42 @@ impl<'o> LineWriter<'o> {
         self.last == Last::Text
     }
 
+    /// If a non-empty line is in progress under `Wrap::Width`, returns the
+    /// maximum length of a printable-ASCII chunk that strictly fits after a
+    /// space (`self.width + 1 + len < max_width`).
+    #[inline]
+    pub(crate) fn remaining_width(&self) -> Option<usize> {
+        let Wrap::Width(max_width) = self.wrap else {
+            return None;
+        };
+        if self.is_line_complete || self.line_start == self.output.text.len() {
+            return None;
+        }
+        max_width.checked_sub(self.width + 2)
+    }
+
+    /// Appends a pre-validated chunk of printable-ASCII words separated by
+    /// single spaces that strictly fits on the current non-empty line, followed
+    /// by a space.
+    #[inline]
+    pub(crate) fn push_ascii_chunk_and_space(&mut self, chunk: &str, escapable: bool) {
+        debug_assert!(self.last != Last::Text);
+        debug_assert!(!self.is_line_complete && self.line_start < self.output.text.len());
+        debug_assert!(!chunk.is_empty());
+        debug_assert!(is_ascii_printable(chunk));
+        debug_assert!(!chunk.starts_with(' ') && !chunk.ends_with(' '));
+        if let Wrap::Width(max_width) = self.wrap {
+            debug_assert!(self.width + 1 + chunk.len() < max_width);
+        }
+        self.output.text.push(' ');
+        self.output.text.push_str(chunk);
+        self.width += 1 + chunk.len();
+        self.word_escapable = escapable;
+        self.break_pending = false;
+        self.last_text_escapable = Some(escapable);
+        self.last = Last::Space;
+    }
+
     /// Appends a complete word that contains no line breaks, followed by a
     /// space. The caller must ensure there is no word already in progress.
     /// `word_width` must equal `display_width(word)` when `needs_words()` is
