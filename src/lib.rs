@@ -299,6 +299,45 @@ impl Formatter {
 
     /// Renders `tree` until the output has the same meaning and is stable.
     fn render_verified(&self, document: &Document<'_>, tree: &Tree<'_>) -> Result<String, Error> {
+        // Fast path: if the first pass produces the exact normalized input (and
+        // no code formatter modified `tree`), re-parsing and re-rendering would
+        // yield the same tree and output.
+        if self.code_formatter.is_none() && !document.has_front_matter() {
+            let output = self.render(document, tree, false);
+            if output == document.body.as_ref() {
+                return Ok(output);
+            }
+            let meaning = semantics::tokens(tree, self.wrap);
+            let actual = Document::new(&output, self.syntax);
+            if actual.front_matter == document.front_matter
+                && let Ok(next_tree) = parse::parse(&actual.body, self.syntax, true)
+                && semantics::matches(&next_tree, self.wrap, &meaning)
+            {
+                return self.render_verified_passes(
+                    document,
+                    &next_tree,
+                    &meaning,
+                    &output,
+                    MAX_PASSES - 1,
+                );
+            }
+            // Fall back to `keep_markers = true` on pass 1.
+            let output = self.render(document, tree, true);
+            let actual = Document::new(&output, self.syntax);
+            if actual.front_matter == document.front_matter
+                && let Ok(next_tree) = parse::parse(&actual.body, self.syntax, true)
+                && semantics::matches(&next_tree, self.wrap, &meaning)
+            {
+                return self.render_verified_passes(
+                    document,
+                    &next_tree,
+                    &meaning,
+                    &output,
+                    MAX_PASSES - 1,
+                );
+            }
+            return Err(Error::MeaningChanged);
+        }
         let meaning = semantics::tokens(tree, self.wrap);
         // The second pass is usually the last.
         self.render_verified_passes(document, tree, &meaning, "", MAX_PASSES)
@@ -327,7 +366,7 @@ impl Formatter {
             let actual = Document::new(&output, self.syntax);
             if actual.front_matter == document.front_matter
                 && let Ok(next_tree) = parse::parse(&actual.body, self.syntax, true)
-                && semantics::tokens(&next_tree, self.wrap) == meaning
+                && semantics::matches(&next_tree, self.wrap, meaning)
             {
                 return self.render_verified_passes(
                     document,
