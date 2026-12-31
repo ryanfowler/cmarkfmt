@@ -169,7 +169,7 @@ impl Renderer {
         output
     }
 
-    fn fragments(&self, content: &[Inline], in_table: bool) -> Vec<Fragment> {
+    fn fragments<'a>(&self, content: &'a [Inline], in_table: bool) -> Vec<Fragment<'a>> {
         let style = Style {
             emphasis: self.emphasis,
             keep_markers: self.keep_markers,
