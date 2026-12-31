@@ -132,7 +132,7 @@ struct Writer<'a, 'b> {
     delimiters: DelimiterSet,
     /// True if there is a character in the text that is also in `delimiters`.
     needs_escapes: bool,
-    /// True if all whitespace inside the text is single spaces.
+    /// True if the text has no tabs, no newlines, and no adjacent spaces.
     has_single_spaces: bool,
     fragments: &'b mut Vec<Fragment<'a>>,
 }

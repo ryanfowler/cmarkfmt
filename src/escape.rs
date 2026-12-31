@@ -298,7 +298,7 @@ impl TextSurvey {
         self.pairs & URL != 0
     }
 
-    /// Returns true if all whitespace inside the text is single spaces.
+    /// Returns true if the text has no tabs, no newlines, and no adjacent spaces.
     pub(crate) fn has_single_spaces(self) -> bool {
         self.classes & LINE_SPACE == 0 && self.pairs & SPACE == 0
     }
