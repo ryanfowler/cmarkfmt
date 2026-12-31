@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use pulldown_cmark::{Alignment, LinkType};
 
 use crate::Wrap;
+use crate::escape::has_single_spaces;
 use crate::tree::*;
 
 /// A unit of meaning. Two documents are equivalent if their tokens are equal.
@@ -70,22 +71,166 @@ pub(crate) enum Token<'a> {
 pub(crate) fn tokens<'a>(tree: &'a Tree<'a>, wrap: Wrap) -> Vec<Token<'a>> {
     let mut writer = Writer {
         tree,
-        tokens: Vec::with_capacity((tree.blocks.len() + tree.inlines.len()) * 2),
+        sink: CollectSink(Vec::with_capacity(
+            (tree.blocks.len() + tree.inlines.len()) * 2,
+        )),
         ignore_breaks: wrap != Wrap::Preserve,
     };
     writer.blocks(&tree.blocks);
-    writer.tokens
+    writer.sink.0
 }
 
-struct Writer<'a> {
+/// Returns true if `tree` has the same meaning as `expected`.
+pub(crate) fn matches(tree: &Tree<'_>, wrap: Wrap, expected: &[Token<'_>]) -> bool {
+    let mut writer = Writer {
+        tree,
+        sink: MatchSink {
+            expected,
+            index: 0,
+            pending_text: None,
+            ok: true,
+        },
+        ignore_breaks: wrap != Wrap::Preserve,
+    };
+    writer.blocks(&tree.blocks);
+    writer.sink.flush_text();
+    writer.sink.ok && writer.sink.index == writer.sink.expected.len()
+}
+
+trait Sink<'a> {
+    fn is_ok(&self) -> bool;
+    fn push(&mut self, token: Token<'a>);
+    fn text(&mut self, value: &'a str);
+    fn trim_space(&mut self);
+}
+
+struct CollectSink<'a>(Vec<Token<'a>>);
+
+impl<'a> Sink<'a> for CollectSink<'a> {
+    #[inline]
+    fn is_ok(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn push(&mut self, token: Token<'a>) {
+        self.0.push(token);
+    }
+
+    /// Adds text. A run of whitespace is the same as one space.
+    fn text(&mut self, value: &'a str) {
+        if let Some(Token::Text(existing)) = self.0.last_mut() {
+            append_text(existing, value);
+        } else {
+            self.0.push(Token::Text(collapsed_text(value)));
+        }
+    }
+
+    /// Removes a space at the end of a line.
+    fn trim_space(&mut self) {
+        if let Some(Token::Text(text)) = self.0.last_mut()
+            && trim_trailing_space(text)
+        {
+            self.0.pop();
+        }
+    }
+}
+
+struct MatchSink<'a, 'e> {
+    expected: &'e [Token<'e>],
+    index: usize,
+    pending_text: Option<Cow<'a, str>>,
+    ok: bool,
+}
+
+impl<'a> MatchSink<'a, '_> {
+    #[inline]
+    fn flush_text(&mut self) {
+        if let Some(text) = self.pending_text.take() {
+            match self.expected.get(self.index) {
+                Some(Token::Text(expected)) if expected.as_ref() == text.as_ref() => {
+                    self.index += 1;
+                }
+                _ => self.ok = false,
+            }
+        }
+    }
+}
+
+impl<'a> Sink<'a> for MatchSink<'a, '_> {
+    #[inline]
+    fn is_ok(&self) -> bool {
+        self.ok
+    }
+
+    #[inline]
+    fn push(&mut self, token: Token<'a>) {
+        self.flush_text();
+        if !self.ok {
+            return;
+        }
+        match self.expected.get(self.index) {
+            Some(expected) if *expected == token => self.index += 1,
+            _ => self.ok = false,
+        }
+    }
+
+    fn text(&mut self, value: &'a str) {
+        if let Some(existing) = &mut self.pending_text {
+            append_text(existing, value);
+        } else {
+            self.pending_text = Some(collapsed_text(value));
+        }
+    }
+
+    fn trim_space(&mut self) {
+        if let Some(text) = &mut self.pending_text
+            && trim_trailing_space(text)
+        {
+            self.pending_text = None;
+        }
+    }
+}
+
+fn collapsed_text(value: &str) -> Cow<'_, str> {
+    if has_single_spaces(value) {
+        return Cow::Borrowed(value);
+    }
+    let mut owned = String::with_capacity(value.len());
+    push_collapsed(&mut owned, value);
+    Cow::Owned(owned)
+}
+
+fn append_text(existing: &mut Cow<'_, str>, value: &str) {
+    if value.is_empty()
+        || (existing.ends_with(' ') && value.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')))
+    {
+        return;
+    }
+    push_collapsed(existing.to_mut(), value);
+}
+
+/// Removes trailing `' '` bytes from `text`. Returns true if `text` is now empty.
+fn trim_trailing_space(text: &mut Cow<'_, str>) -> bool {
+    match text {
+        Cow::Borrowed(s) => *s = s.trim_end_matches(' '),
+        Cow::Owned(s) => s.truncate(s.trim_end_matches(' ').len()),
+    }
+    text.is_empty()
+}
+
+struct Writer<'a, S> {
     tree: &'a Tree<'a>,
-    tokens: Vec<Token<'a>>,
+    sink: S,
     ignore_breaks: bool,
 }
 
-impl<'a> Writer<'a> {
+impl<'a, S: Sink<'a>> Writer<'a, S> {
     fn blocks(&mut self, blocks: &'a [Block<'a>]) {
         for (block, children) in siblings(blocks) {
+            if !self.sink.is_ok() {
+                return;
+            }
             self.block(&block.kind, children);
         }
     }
@@ -117,9 +262,9 @@ impl<'a> Writer<'a> {
                     Cow::Borrowed(text.as_ref())
                 };
                 let info = info.unwrap_or_default();
-                self.tokens.push(Token::CodeBlock { info, text });
+                self.sink.push(Token::CodeBlock { info, text });
             }
-            BlockKind::Html(html) => self.tokens.push(Token::HtmlBlock(html)),
+            BlockKind::Html(html) => self.sink.push(Token::HtmlBlock(html)),
             BlockKind::List { numbering, .. } => {
                 let start = numbering.map(|numbering| numbering.start);
                 self.container(Token::List { start }, children);
@@ -134,46 +279,55 @@ impl<'a> Writer<'a> {
             BlockKind::Table { alignments } => self.container(Token::Table(alignments), children),
             BlockKind::Row { extra } => self.container(Token::Row { extra }, children),
             BlockKind::Cell(content) => self.leaf(Token::Cell, *content, true),
-            BlockKind::Rule => self.tokens.push(Token::Rule),
+            BlockKind::Rule => self.sink.push(Token::Rule),
             BlockKind::LinkDefinition(definition) => {
-                self.tokens.push(Token::LinkDefinition(definition));
+                self.sink.push(Token::LinkDefinition(definition));
             }
-            BlockKind::Ignored(text) => self.tokens.push(Token::Ignored(text)),
+            BlockKind::Ignored(text) => self.sink.push(Token::Ignored(text)),
         }
     }
 
     fn container(&mut self, token: Token<'a>, blocks: &'a [Block<'a>]) {
-        self.tokens.push(token);
+        self.sink.push(token);
+        if !self.sink.is_ok() {
+            return;
+        }
         self.blocks(blocks);
-        self.tokens.push(Token::End);
+        self.sink.push(Token::End);
     }
 
     fn leaf(&mut self, token: Token<'a>, content: Content, ignore_breaks: bool) {
-        self.tokens.push(token);
+        self.sink.push(token);
+        if !self.sink.is_ok() {
+            return;
+        }
         self.inlines(self.tree.content(content), ignore_breaks);
-        self.trim_space();
-        self.tokens.push(Token::End);
+        self.sink.trim_space();
+        self.sink.push(Token::End);
     }
 
     fn inlines(&mut self, content: &'a [Inline<'a>], ignore_breaks: bool) {
         for (inline, children) in siblings(content) {
+            if !self.sink.is_ok() {
+                return;
+            }
             let token = match inline {
                 Inline::Text { value, .. } => {
-                    self.text(&self.tree.values[*value as usize]);
+                    self.sink.text(&self.tree.values[*value as usize]);
                     continue;
                 }
                 Inline::SoftBreak if ignore_breaks => {
-                    self.text(" ");
+                    self.sink.text(" ");
                     continue;
                 }
                 Inline::Span { kind, .. } => {
-                    self.tokens.push(Token::Span(*kind));
+                    self.sink.push(Token::Span(*kind));
                     self.inlines(children, ignore_breaks);
                     Token::End
                 }
                 Inline::Link { index, .. } => {
                     let link = &self.tree.links[*index as usize];
-                    self.tokens.push(Token::Link {
+                    self.sink.push(Token::Link {
                         image: link.image,
                         kind: link.kind,
                         dest: link.dest.as_ref(),
@@ -184,11 +338,11 @@ impl<'a> Writer<'a> {
                     Token::End
                 }
                 Inline::SoftBreak => {
-                    self.trim_space();
+                    self.sink.trim_space();
                     Token::SoftBreak
                 }
                 Inline::HardBreak { .. } => {
-                    self.trim_space();
+                    self.sink.trim_space();
                     Token::HardBreak
                 }
                 Inline::Code { text, .. } => Token::Code(text.as_ref()),
@@ -199,62 +353,9 @@ impl<'a> Writer<'a> {
                 },
                 Inline::FootnoteReference(label) => Token::FootnoteReference(label.as_ref()),
             };
-            self.tokens.push(token);
+            self.sink.push(token);
         }
     }
-
-    /// Adds text. A run of whitespace is the same as one space.
-    fn text(&mut self, value: &'a str) {
-        if let Some(Token::Text(existing)) = self.tokens.last_mut() {
-            if value.is_empty()
-                || (existing.ends_with(' ')
-                    && value.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')))
-            {
-                return;
-            }
-            push_collapsed(existing.to_mut(), value);
-            return;
-        }
-        if is_collapsed_text(value) {
-            self.tokens.push(Token::Text(Cow::Borrowed(value)));
-            return;
-        }
-        let mut owned = String::with_capacity(value.len());
-        push_collapsed(&mut owned, value);
-        self.tokens.push(Token::Text(Cow::Owned(owned)));
-    }
-
-    /// Removes a space at the end of a line.
-    fn trim_space(&mut self) {
-        if let Some(Token::Text(text)) = self.tokens.last_mut() {
-            match text {
-                Cow::Borrowed(s) => *s = s.trim_end_matches(' '),
-                Cow::Owned(s) => s.truncate(s.trim_end_matches(' ').len()),
-            }
-            if text.is_empty() {
-                self.tokens.pop();
-            }
-        }
-    }
-}
-
-/// Returns true if `value` has no `\t`, `\n`, or consecutive spaces (`"  "`).
-#[inline]
-fn is_collapsed_text(value: &str) -> bool {
-    let mut prev_space = false;
-    for &b in value.as_bytes() {
-        match b {
-            b' ' => {
-                if prev_space {
-                    return false;
-                }
-                prev_space = true;
-            }
-            b'\t' | b'\n' => return false,
-            _ => prev_space = false,
-        }
-    }
-    true
 }
 
 /// Appends `value` to `out`, collapsing runs of `' '`, `'\t'`, and `'\n'` into
