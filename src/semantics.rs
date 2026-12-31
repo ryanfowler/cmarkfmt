@@ -1,5 +1,7 @@
 //! Compares the meaning of documents.
 
+use std::borrow::Cow;
+
 use pulldown_cmark::{Alignment, LinkType};
 
 use crate::Wrap;
@@ -9,59 +11,59 @@ use crate::tree::*;
 ///
 /// Tokens exclude style, for example markers, escapes, and indentation.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Token {
+pub(crate) enum Token<'a> {
     Paragraph {
         tight: bool,
     },
     Heading {
         level: usize,
-        attributes: Option<String>,
+        attributes: Option<&'a str>,
     },
     Quote(Option<&'static str>),
     CodeBlock {
-        info: String,
-        text: String,
+        info: &'a str,
+        text: Cow<'a, str>,
     },
-    HtmlBlock(String),
+    HtmlBlock(&'a str),
     List {
         start: Option<u64>,
     },
     Item {
         checked: Option<bool>,
     },
-    Footnote(String),
+    Footnote(&'a str),
     DefinitionList,
     Term,
     Definition,
-    Table(Vec<Alignment>),
+    Table(&'a [Alignment]),
     Row {
-        extra: Vec<String>,
+        extra: &'a [Cow<'a, str>],
     },
     Cell,
     Rule,
     LinkDefinition {
-        label: String,
-        dest: String,
-        title: String,
+        label: &'a str,
+        dest: &'a str,
+        title: &'a str,
     },
-    Ignored(String),
-    Text(String),
-    Code(String),
-    Html(String),
+    Ignored(&'a str),
+    Text(Cow<'a, str>),
+    Code(&'a str),
+    Html(Cow<'a, str>),
     Math {
         display: bool,
-        text: String,
+        text: Cow<'a, str>,
     },
-    FootnoteReference(String),
+    FootnoteReference(&'a str),
     SoftBreak,
     HardBreak,
     Span(SpanKind),
     Link {
         image: bool,
         kind: LinkType,
-        dest: String,
-        title: String,
-        label: String,
+        dest: &'a str,
+        title: &'a str,
+        label: &'a str,
     },
     /// The end of the most recent token that contains other tokens.
     End,
@@ -69,28 +71,28 @@ pub(crate) enum Token {
 
 /// Returns the meaning of a document. If `wrap` permits new line breaks in
 /// paragraphs, a soft line break is the same as a space.
-pub(crate) fn tokens(blocks: &[Block<'_>], wrap: Wrap) -> Vec<Token> {
+pub(crate) fn tokens<'a>(blocks: &'a [Block<'a>], wrap: Wrap) -> Vec<Token<'a>> {
     let mut writer = Writer {
-        tokens: Vec::new(),
+        tokens: Vec::with_capacity(blocks.len() * 4),
         ignore_breaks: wrap != Wrap::Preserve,
     };
     writer.blocks(blocks);
     writer.tokens
 }
 
-struct Writer {
-    tokens: Vec<Token>,
+struct Writer<'a> {
+    tokens: Vec<Token<'a>>,
     ignore_breaks: bool,
 }
 
-impl Writer {
-    fn blocks(&mut self, blocks: &[Block<'_>]) {
+impl<'a> Writer<'a> {
+    fn blocks(&mut self, blocks: &'a [Block<'a>]) {
         for block in blocks {
             self.block(&block.kind);
         }
     }
 
-    fn block(&mut self, block: &BlockKind<'_>) {
+    fn block(&mut self, block: &'a BlockKind<'a>) {
         match block {
             BlockKind::Paragraph { content, tight } => {
                 self.leaf(
@@ -102,21 +104,25 @@ impl Writer {
             BlockKind::Heading(heading) => {
                 let token = Token::Heading {
                     level: heading.level,
-                    attributes: heading.attributes.as_deref().map(str::to_owned),
+                    attributes: heading.attributes.as_deref(),
                 };
                 self.leaf(token, &heading.content, true);
             }
             BlockKind::Quote { alert, blocks } => self.container(Token::Quote(*alert), blocks),
             BlockKind::Code { info, text } => {
-                let mut text = text.as_ref().to_owned();
                 // Code without a closing fence can lack the last newline.
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                let info = info.as_deref().unwrap_or_default().to_owned();
+                let text = if !text.is_empty() && !text.ends_with('\n') {
+                    let mut owned = String::with_capacity(text.len() + 1);
+                    owned.push_str(text);
+                    owned.push('\n');
+                    Cow::Owned(owned)
+                } else {
+                    Cow::Borrowed(text.as_ref())
+                };
+                let info = info.as_deref().unwrap_or_default();
                 self.tokens.push(Token::CodeBlock { info, text });
             }
-            BlockKind::Html(html) => self.tokens.push(Token::HtmlBlock(html.as_ref().to_owned())),
+            BlockKind::Html(html) => self.tokens.push(Token::HtmlBlock(html.as_ref())),
             BlockKind::List(list) => {
                 let start = list.numbering.as_ref().map(|numbering| numbering.start);
                 self.tokens.push(Token::List { start });
@@ -127,7 +133,7 @@ impl Writer {
                 self.tokens.push(Token::End);
             }
             BlockKind::Footnote { label, blocks } => {
-                self.container(Token::Footnote(label.as_ref().to_owned()), blocks);
+                self.container(Token::Footnote(label.as_ref()), blocks);
             }
             BlockKind::DefinitionList(parts) => {
                 self.tokens.push(Token::DefinitionList);
@@ -144,10 +150,9 @@ impl Writer {
                 self.tokens.push(Token::End);
             }
             BlockKind::Table(table) => {
-                self.tokens.push(Token::Table(table.alignments.clone()));
+                self.tokens.push(Token::Table(&table.alignments));
                 for row in &table.rows {
-                    let extra = row.extra.iter().map(|s| s.as_ref().to_owned()).collect();
-                    self.tokens.push(Token::Row { extra });
+                    self.tokens.push(Token::Row { extra: &row.extra });
                     for cell in &row.cells {
                         self.leaf(Token::Cell, cell, true);
                     }
@@ -158,33 +163,33 @@ impl Writer {
             BlockKind::Rule => self.tokens.push(Token::Rule),
             BlockKind::LinkDefinition { label, dest, title } => {
                 self.tokens.push(Token::LinkDefinition {
-                    label: label.as_ref().to_owned(),
-                    dest: dest.as_ref().to_owned(),
-                    title: title.as_ref().to_owned(),
+                    label: label.as_ref(),
+                    dest: dest.as_ref(),
+                    title: title.as_ref(),
                 });
             }
-            BlockKind::Ignored(text) => self.tokens.push(Token::Ignored(text.as_ref().to_owned())),
+            BlockKind::Ignored(text) => self.tokens.push(Token::Ignored(text.as_ref())),
         }
     }
 
-    fn container(&mut self, token: Token, blocks: &[Block<'_>]) {
+    fn container(&mut self, token: Token<'a>, blocks: &'a [Block<'a>]) {
         self.tokens.push(token);
         self.blocks(blocks);
         self.tokens.push(Token::End);
     }
 
-    fn leaf(&mut self, token: Token, content: &[Inline<'_>], ignore_breaks: bool) {
+    fn leaf(&mut self, token: Token<'a>, content: &'a [Inline<'a>], ignore_breaks: bool) {
         self.tokens.push(token);
         self.inlines(content, ignore_breaks);
         self.trim_space();
         self.tokens.push(Token::End);
     }
 
-    fn inlines(&mut self, content: &[Inline<'_>], ignore_breaks: bool) {
+    fn inlines(&mut self, content: &'a [Inline<'a>], ignore_breaks: bool) {
         for inline in content {
             let token = match inline {
                 Inline::Text { value, .. } => {
-                    self.text(value);
+                    self.text(value.as_ref());
                     continue;
                 }
                 Inline::SoftBreak if ignore_breaks => {
@@ -200,9 +205,9 @@ impl Writer {
                     self.tokens.push(Token::Link {
                         image: link.image,
                         kind: link.kind,
-                        dest: link.dest.as_ref().to_owned(),
-                        title: link.title.as_ref().to_owned(),
-                        label: link.label.as_ref().to_owned(),
+                        dest: link.dest.as_ref(),
+                        title: link.title.as_ref(),
+                        label: link.label.as_ref(),
                     });
                     self.inlines(&link.content, ignore_breaks);
                     Token::End
@@ -215,41 +220,46 @@ impl Writer {
                     self.trim_space();
                     Token::HardBreak
                 }
-                Inline::Code { text, .. } => Token::Code(text.as_ref().to_owned()),
-                Inline::Html(html) => Token::Html(trim_lines(html)),
+                Inline::Code { text, .. } => Token::Code(text.as_ref()),
+                Inline::Html(html) => Token::Html(trim_lines(html.as_ref())),
                 Inline::Math { display, text } => Token::Math {
                     display: *display,
-                    text: trim_lines(text),
+                    text: trim_lines(text.as_ref()),
                 },
-                Inline::FootnoteReference(label) => {
-                    Token::FootnoteReference(label.as_ref().to_owned())
-                }
+                Inline::FootnoteReference(label) => Token::FootnoteReference(label.as_ref()),
             };
             self.tokens.push(token);
         }
     }
 
     /// Adds text. A run of whitespace is the same as one space.
-    fn text(&mut self, value: &str) {
-        if !matches!(self.tokens.last(), Some(Token::Text(_))) {
-            self.tokens.push(Token::Text(String::new()));
-        }
-        let Some(Token::Text(text)) = self.tokens.last_mut() else {
-            return;
-        };
-        for c in value.chars() {
-            if !matches!(c, ' ' | '\t' | '\n') {
-                text.push(c);
-            } else if !text.ends_with(' ') {
-                text.push(' ');
+    fn text(&mut self, value: &'a str) {
+        if let Some(Token::Text(existing)) = self.tokens.last_mut() {
+            if value.is_empty()
+                || (existing.ends_with(' ')
+                    && value.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')))
+            {
+                return;
             }
+            push_collapsed(existing.to_mut(), value);
+            return;
         }
+        if is_collapsed_text(value) {
+            self.tokens.push(Token::Text(Cow::Borrowed(value)));
+            return;
+        }
+        let mut owned = String::with_capacity(value.len());
+        push_collapsed(&mut owned, value);
+        self.tokens.push(Token::Text(Cow::Owned(owned)));
     }
 
     /// Removes a space at the end of a line.
     fn trim_space(&mut self) {
         if let Some(Token::Text(text)) = self.tokens.last_mut() {
-            text.truncate(text.trim_end_matches(' ').len());
+            match text {
+                Cow::Borrowed(s) => *s = s.trim_end_matches(' '),
+                Cow::Owned(s) => s.truncate(s.trim_end_matches(' ').len()),
+            }
             if text.is_empty() {
                 self.tokens.pop();
             }
@@ -257,8 +267,60 @@ impl Writer {
     }
 }
 
+/// Returns true if `value` has no `\t`, `\n`, or consecutive spaces (`"  "`).
+#[inline]
+fn is_collapsed_text(value: &str) -> bool {
+    let mut prev_space = false;
+    for &b in value.as_bytes() {
+        match b {
+            b' ' => {
+                if prev_space {
+                    return false;
+                }
+                prev_space = true;
+            }
+            b'\t' | b'\n' => return false,
+            _ => prev_space = false,
+        }
+    }
+    true
+}
+
+/// Appends `value` to `out`, collapsing runs of `' '`, `'\t'`, and `'\n'` into
+/// a single `' '`.
+fn push_collapsed(out: &mut String, value: &str) {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n') {
+            i += 1;
+        }
+        if i > start {
+            out.push_str(&value[start..i]);
+        }
+        if i < bytes.len() {
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+                i += 1;
+            }
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+    }
+}
+
 /// Removes the indentation of each line. It has no meaning in inline content.
-fn trim_lines(text: &str) -> String {
-    let lines = text.split('\n').map(|line| line.trim_matches([' ', '\t']));
-    lines.collect::<Vec<_>>().join("\n")
+fn trim_lines(text: &str) -> Cow<'_, str> {
+    if !text.contains('\n') {
+        return Cow::Borrowed(text.trim_matches([' ', '\t']));
+    }
+    let mut output = String::with_capacity(text.len());
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        output.push_str(line.trim_matches([' ', '\t']));
+    }
+    Cow::Owned(output)
 }

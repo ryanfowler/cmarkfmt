@@ -293,7 +293,7 @@ impl Formatter {
         &self,
         document: &Document<'_>,
         blocks: &[Block<'_>],
-        meaning: &[Token],
+        meaning: &[Token<'_>],
         previous: &str,
         remaining: usize,
     ) -> Result<String, Error> {
