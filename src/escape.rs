@@ -116,18 +116,42 @@ fn label_len(text: &str) -> Option<usize> {
 /// Returns true if `line` can end the paragraph before it, or can change that
 /// paragraph into a heading or a table.
 pub(crate) fn interrupts_paragraph(line: &str, syntax: Syntax) -> bool {
+    let Some(&first) = line.as_bytes().first() else {
+        return false;
+    };
+    // Most lines start with an ASCII letter or other byte that cannot interrupt
+    // a paragraph; reject them before trimming trailing whitespace.
+    if !matches!(
+        first,
+        b'0'..=b'9'
+            | b'#'
+            | b'>'
+            | b'-'
+            | b'+'
+            | b'*'
+            | b'_'
+            | b'`'
+            | b'~'
+            | b'<'
+            | b'['
+            | b':'
+            | b'='
+            | b'|'
+    ) {
+        return false;
+    }
     let line = line.trim_end();
     let consists_of = |bytes: &[u8]| line.bytes().all(|b| bytes.contains(&b));
-    match line.as_bytes().first() {
+    match first {
         // An empty item cannot interrupt a paragraph.
-        Some(b'*' | b'+') if line.len() == 1 => false,
-        Some(b'0'..=b'9') => {
+        b'*' | b'+' if line.len() == 1 => false,
+        b'0'..=b'9' => {
             // Only a list that starts at 1 can interrupt a paragraph.
             let number = line.trim_start_matches('0');
             starts_block(line, syntax) && number.starts_with('1') && number[2..].starts_with(' ')
         }
-        Some(b'=') => consists_of(b"="),
-        Some(b'-' | b':' | b'|') if line.contains('-') && consists_of(b"-:| ") => true,
+        b'=' => consists_of(b"="),
+        b'-' | b':' | b'|' if line.contains('-') && consists_of(b"-:| ") => true,
 
         _ => starts_block(line, syntax),
     }
@@ -382,48 +406,67 @@ pub(crate) fn escape_delimiters<'a>(
     if !delimiters.any_in(text) {
         return Cow::Borrowed(text);
     }
-    let mut output = String::with_capacity(text.len() + 8);
+    let mut output: Option<String> = None;
     let mut previous = before;
-    let mut rest = text;
-    while let Some(&first_byte) = rest.as_bytes().first() {
+    let mut pos = 0;
+    let bytes = text.as_bytes();
+    while pos < bytes.len() {
+        let first_byte = bytes[pos];
         if first_byte == b'\\' {
-            let len = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
-            let (token, tail) = rest.split_at(len);
-            output.push_str(token);
+            let len = 1 + text[pos + 1..].chars().next().map_or(0, char::len_utf8);
+            let token = &text[pos..pos + len];
+            if let Some(out) = &mut output {
+                out.push_str(token);
+            }
             previous = token.chars().next_back().unwrap_or('\\');
-            rest = tail;
+            pos += len;
             continue;
         }
         if delimiters.contains_byte(first_byte) {
             let c = first_byte as char;
-            let len = rest.bytes().take_while(|&b| b == first_byte).count();
-            let (token, tail) = rest.split_at(len);
-            let next = tail.chars().next().unwrap_or(after);
+            let len = bytes[pos..]
+                .iter()
+                .take_while(|&&b| b == first_byte)
+                .count();
+            let token = &text[pos..pos + len];
+            let next = text[pos + len..].chars().next().unwrap_or(after);
             let is_between = |test: fn(char) -> bool| test(previous) && test(next);
             let is_literal = (c != '`' && is_between(char::is_whitespace))
                 || (c == '_' && is_between(char::is_alphanumeric));
             if is_literal {
-                output.push_str(token);
+                if let Some(out) = &mut output {
+                    out.push_str(token);
+                }
             } else {
+                let out = output.get_or_insert_with(|| {
+                    let mut buf = String::with_capacity(text.len() + 8);
+                    buf.push_str(&text[..pos]);
+                    buf
+                });
                 for _ in 0..len {
-                    output.push('\\');
-                    output.push(c);
+                    out.push('\\');
+                    out.push(c);
                 }
             }
             previous = c;
-            rest = tail;
+            pos += len;
             continue;
         }
-        let plain_len = rest
-            .bytes()
-            .position(|b| b == b'\\' || delimiters.contains_byte(b))
-            .unwrap_or(rest.len());
-        let (token, tail) = rest.split_at(plain_len);
-        output.push_str(token);
+        let plain_len = bytes[pos..]
+            .iter()
+            .position(|&b| b == b'\\' || delimiters.contains_byte(b))
+            .unwrap_or(bytes.len() - pos);
+        let token = &text[pos..pos + plain_len];
+        if let Some(out) = &mut output {
+            out.push_str(token);
+        }
         previous = token.chars().next_back().unwrap();
-        rest = tail;
+        pos += plain_len;
     }
-    Cow::Owned(output)
+    match output {
+        Some(out) => Cow::Owned(out),
+        None => Cow::Borrowed(text),
+    }
 }
 
 /// Appends a code span that contains `text`. If `fence_len` is `None`, the fence

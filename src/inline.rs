@@ -244,26 +244,52 @@ impl<'a> Writer<'a, '_> {
         } else {
             Cow::Borrowed(source)
         };
-        if !self.lines.needs_words()
-            && self
+        let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n');
+        if !self.lines.needs_words() {
+            if self
                 .has_single_spaces
                 .unwrap_or_else(|| has_single_spaces(&text))
-        {
-            // Only the spaces at the ends can be next to a line break.
-            let without_start = text.strip_prefix(' ').unwrap_or(&text);
-            if without_start.len() < text.len() {
+            {
+                // Only the spaces at the ends can be next to a line break.
+                let without_start = text.strip_prefix(' ').unwrap_or(&text);
+                if without_start.len() < text.len() {
+                    self.lines.space();
+                }
+                let inner = without_start.strip_suffix(' ').unwrap_or(without_start);
+                if !inner.is_empty() {
+                    self.lines.text(true).push_str(inner);
+                }
+                if inner.len() < without_start.len() {
+                    self.lines.space();
+                }
+                return;
+            }
+            let bytes = text.as_bytes();
+            let mut start = 0;
+            while start < bytes.len() && is_ws(bytes[start]) {
+                start += 1;
+            }
+            if start > 0 {
                 self.lines.space();
             }
-            let inner = without_start.strip_suffix(' ').unwrap_or(without_start);
-            if !inner.is_empty() {
-                self.lines.text(true).push_str(inner);
+            let mut end = bytes.len();
+            while end > start && is_ws(bytes[end - 1]) {
+                end -= 1;
             }
-            if inner.len() < without_start.len() {
+            if start < end {
+                let inner = &text[start..end];
+                let out = self.lines.text(true);
+                if has_single_spaces(inner) {
+                    out.push_str(inner);
+                } else {
+                    push_collapsed_spaces(out, inner);
+                }
+            }
+            if end < bytes.len() {
                 self.lines.space();
             }
             return;
         }
-        let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n');
         let bytes = text.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -284,7 +310,7 @@ impl<'a> Writer<'a, '_> {
             let word = &text[start..i];
             if i < bytes.len() {
                 if !self.lines.in_word() {
-                    let word_width = if ascii || !self.lines.needs_words() {
+                    let word_width = if ascii {
                         word.len()
                     } else {
                         display_width(word)
@@ -440,6 +466,36 @@ impl<'a> Writer<'a, '_> {
             output.truncate(start);
             output.push_str(&escaped);
         }
+    }
+}
+
+/// Appends `text` to `out`, collapsing runs of `' '`, `'\t'`, and `'\n'` into
+/// a single `' '`. Single spaces are copied in-place with surrounding text.
+fn push_collapsed_spaces(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let needs_collapse = b == b'\t'
+            || b == b'\n'
+            || (b == b' ' && i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\t' | b'\n'));
+        if !needs_collapse {
+            i += 1;
+            continue;
+        }
+        if i > start {
+            out.push_str(&text[start..i]);
+        }
+        out.push(' ');
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+            i += 1;
+        }
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&text[start..]);
     }
 }
 
