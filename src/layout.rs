@@ -6,6 +6,7 @@ use crate::escape::{
     DELIMITERS, escape_line_start, escape_link_definition_at, has_definition_label,
     interrupts_paragraph, interrupts_paragraph_with_x, starts_block, starts_block_with_x,
 };
+use crate::output::Output;
 use crate::{Syntax, Wrap};
 
 /// A line with this indentation always continues a paragraph.
@@ -40,13 +41,13 @@ enum Last {
     HardBreak,
 }
 
-/// Appends the lines of a paragraph, a heading, or a table cell to a string.
+/// Appends the lines of a paragraph, a heading, or a table cell to the output.
 ///
 /// Parts of the text without a space between them are one word, which stays on
 /// one line. The writer usually appends text directly to the output. It corrects
 /// the start of a line after the line is complete.
 pub(crate) struct LineWriter<'o> {
-    output: &'o mut String,
+    output: &'o mut Output,
     /// The position in `output` where the content starts.
     start: usize,
     /// The position in `output` where the current line starts.
@@ -83,14 +84,14 @@ impl<'o> LineWriter<'o> {
     /// first line. Then the first line cannot start a different block. `buffer`
     /// is memory for temporary text.
     pub(crate) fn new(
-        output: &'o mut String,
+        output: &'o mut Output,
         buffer: &'o mut String,
         wrap: Wrap,
         syntax: Syntax,
         at_line_start: bool,
     ) -> Self {
         buffer.clear();
-        let start = output.len();
+        let start = output.text.len();
         LineWriter {
             output,
             start,
@@ -122,7 +123,7 @@ impl<'o> LineWriter<'o> {
     pub(crate) fn last_char(&self) -> Option<char> {
         match self.last {
             Last::Start => None,
-            Last::Text if self.word.is_empty() => self.output.chars().next_back(),
+            Last::Text if self.word.is_empty() => self.output.text.chars().next_back(),
             Last::Text => self.word.chars().next_back(),
             Last::Space | Last::HardBreak => Some(' '),
         }
@@ -147,7 +148,7 @@ impl<'o> LineWriter<'o> {
         if self.is_buffered {
             self.word
         } else {
-            self.output
+            &mut self.output.text
         }
     }
 
@@ -185,15 +186,15 @@ impl<'o> LineWriter<'o> {
         // delimiter.
         let needs_space = (after_space || self.last == Last::Space)
             && self.last_text_escapable == Some(true)
-            && self.output.ends_with(DELIMITERS);
+            && self.output.text.ends_with(DELIMITERS);
         self.escape_line_end();
         if self.break_pending && self.wrap == Wrap::Preserve {
             self.end_line();
         } else if needs_space {
-            self.output.push(' ');
+            self.output.text.push(' ');
         }
         self.start_line();
-        self.output.push('\\');
+        self.output.text.push('\\');
         self.end_line();
         self.break_pending = false;
         self.last_text_escapable = None;
@@ -215,7 +216,7 @@ impl<'o> LineWriter<'o> {
         if self.is_line_complete {
             ""
         } else {
-            &self.output[self.line_start..]
+            &self.output.text[self.line_start..]
         }
     }
 
@@ -232,7 +233,7 @@ impl<'o> LineWriter<'o> {
             self.end_line();
             self.line_escapable = self.word_escapable;
         } else {
-            self.output.push(' ');
+            self.output.text.push(' ');
             self.width += 1;
         }
         self.start_line();
@@ -301,17 +302,17 @@ impl<'o> LineWriter<'o> {
         for (index, line) in text.split('\n').enumerate() {
             let mut line = line;
             if index > 0 {
-                self.output.push('\n');
+                self.output.new_line();
                 self.width = 0;
                 let content = line.trim_start();
                 let is_indented = line.len() - content.len() >= INDENT.len();
                 if !is_indented && interrupts_paragraph(content, self.syntax) {
-                    self.output.push_str(INDENT);
+                    self.output.text.push_str(INDENT);
                     self.width = INDENT.len();
                     line = content;
                 }
             }
-            self.output.push_str(line);
+            self.output.text.push_str(line);
             if self.needs_words() {
                 self.width += display_width(line);
             }
@@ -324,15 +325,15 @@ impl<'o> LineWriter<'o> {
         let line = self.line();
         let backslashes = line.len() - line.trim_end_matches('\\').len();
         if backslashes % 2 == 1 {
-            self.output.push('\\');
+            self.output.text.push('\\');
         }
     }
 
     /// Starts a new line if the current line is complete.
     fn start_line(&mut self) {
         if self.is_line_complete {
-            self.output.push('\n');
-            self.line_start = self.output.len();
+            self.output.new_line();
+            self.line_start = self.output.text.len();
             self.is_line_complete = false;
         }
     }
@@ -348,10 +349,10 @@ impl<'o> LineWriter<'o> {
                 self.line_escapable && (self.is_first_line() || !self.line().starts_with('`'));
             if can_escape {
                 let line = escape_line_start(self.line());
-                self.output.truncate(self.line_start);
-                self.output.push_str(&line);
+                self.output.text.truncate(self.line_start);
+                self.output.text.push_str(&line);
             } else if !self.is_first_line() {
-                self.output.insert_str(self.line_start, INDENT);
+                self.output.text.insert_str(self.line_start, INDENT);
             }
         }
         self.is_line_complete = true;

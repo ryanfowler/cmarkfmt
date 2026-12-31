@@ -17,6 +17,7 @@ mod document;
 mod escape;
 mod inline;
 mod layout;
+mod output;
 mod parse;
 mod render;
 mod semantics;
