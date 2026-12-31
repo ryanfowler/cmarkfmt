@@ -1,6 +1,6 @@
 [package]
 name = "cmarkfmt"
-version = "0.2.1"
+version = "0.2.2"
 authors = ["Ryan Fowler"]
 edition = "2024"
 rust-version = "1.90"
