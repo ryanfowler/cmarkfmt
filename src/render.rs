@@ -556,11 +556,7 @@ impl Renderer {
                     buffer,
                 );
                 let cell_text = &buf.content.text[start..];
-                let width = if cell_text
-                    .as_bytes()
-                    .iter()
-                    .fold(true, |ok, &b| ok & (0x20..=0x7e).contains(&b))
-                {
+                let width = if layout::is_ascii_printable(cell_text) {
                     cell_text.len()
                 } else {
                     if cell_text.contains('\n') {

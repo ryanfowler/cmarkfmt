@@ -12,14 +12,18 @@ use crate::{Syntax, Wrap};
 /// A line with this indentation always continues a paragraph.
 const INDENT: &str = "    ";
 
+/// Returns true if all bytes in `text` are printable ASCII (`0x20..=0x7e`).
+#[inline]
+pub(crate) fn is_ascii_printable(text: &str) -> bool {
+    text.as_bytes()
+        .iter()
+        .fold(true, |ok, &b| ok & (0x20..=0x7e).contains(&b))
+}
+
 /// Returns the display width of `text`, using a fast path for printable ASCII.
 #[inline]
 pub(crate) fn display_width(text: &str) -> usize {
-    let is_ascii_printable = text
-        .as_bytes()
-        .iter()
-        .fold(true, |ok, &b| ok & (0x20..=0x7e).contains(&b));
-    if is_ascii_printable {
+    if is_ascii_printable(text) {
         text.len()
     } else {
         text.width()

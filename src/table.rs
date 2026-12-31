@@ -40,6 +40,7 @@ impl TableBuf {
         self.cells.clear();
         self.row_offsets.clear();
         self.row_offsets.push(0);
+        self.widths.clear();
     }
 }
 
