@@ -11,7 +11,7 @@ A safe, deterministic Markdown formatter. It is a Rust library and a command.
 ## Command
 
 ```sh
-cargo install cmarkfmt --features cli
+cargo install cmarkfmt --features cli --locked
 
 cmarkfmt README.md             # Write the result to standard output.
 cmarkfmt --write *.md          # Replace the files.
