@@ -79,7 +79,7 @@ pub(crate) struct DocumentWriter<'a> {
     has_front_matter: bool,
     output: String,
     previous: Option<Previous>,
-    /// Memory that each [`LineWriter`] uses for the current word.
+    /// Memory for temporary text. No function keeps text in it.
     buffer: String,
 }
 
@@ -190,8 +190,6 @@ impl Renderer {
                 );
             }
             BlockKind::Quote { alert } => {
-                let mut content = String::new();
-                self.blocks_into(children, context.nested(2), &mut content, buffer);
                 if let Some(label) = alert {
                     output.push_str("> [!");
                     output.push_str(label);
@@ -203,10 +201,15 @@ impl Renderer {
                         Some(BlockKind::List { .. }) => output.push_str("\n>\n"),
                         Some(_) => output.push('\n'),
                     }
-                } else if is_alert_label(&content) {
-                    content = escape_line_start(&content);
                 }
-                push_prefixed(output, &content, "> ", "> ");
+                output.push_str("> ");
+                let start = output.len();
+                self.blocks_into(children, context.nested(2), output, buffer);
+                if alert.is_none() && is_alert_label(&output[start..]) {
+                    // This is the escape for a bracket.
+                    output.insert(start, '\\');
+                }
+                prefix_lines(output, start, "> ", buffer);
             }
             BlockKind::Code { info, text } => {
                 let needs_fence = matches!(
@@ -214,12 +217,12 @@ impl Renderer {
                     Some(Previous::List { .. } | Previous::Footnote | Previous::DefinitionList)
                 );
                 match info {
-                    None if !needs_fence => push_prefixed(
-                        output,
-                        text.strip_suffix('\n').unwrap_or(text),
-                        "    ",
-                        "    ",
-                    ),
+                    None if !needs_fence => {
+                        output.push_str("    ");
+                        let start = output.len();
+                        output.push_str(text.strip_suffix('\n').unwrap_or(text));
+                        prefix_lines(output, start, "    ", buffer);
+                    }
                     _ => push_fenced(output, info.unwrap_or_default(), text),
                 }
             }
@@ -242,13 +245,12 @@ impl Renderer {
                 return Previous::List { marker };
             }
             BlockKind::Footnote { label } => {
-                let mut content = String::new();
-                self.blocks_into(children, context.nested(4), &mut content, buffer);
-                let mut prefix = String::with_capacity(label.len() + 5);
-                prefix.push_str("[^");
-                prefix.push_str(label);
-                prefix.push_str("]: ");
-                push_prefixed(output, &content, &prefix, "    ");
+                output.push_str("[^");
+                output.push_str(label);
+                output.push_str("]: ");
+                let start = output.len();
+                self.blocks_into(children, context.nested(4), output, buffer);
+                prefix_lines(output, start, "    ", buffer);
                 return Previous::Footnote;
             }
             BlockKind::DefinitionList => {
@@ -416,10 +418,6 @@ impl Renderer {
         output: &mut String,
         buffer: &mut String,
     ) {
-        let mut prefix = String::with_capacity(12);
-        let mut first_prefix = String::new();
-        let mut content = String::new();
-        let mut check_buf = String::new();
         for (index, (item, children)) in siblings(items).enumerate() {
             let BlockKind::Item { checked } = item.kind else {
                 unreachable!("the children of a list are items");
@@ -427,67 +425,52 @@ impl Renderer {
             if index > 0 {
                 output.push_str(if loose { "\n\n" } else { "\n" });
             }
-            prefix.clear();
+            let item_start = output.len();
             match numbering {
-                None => {
-                    prefix.push(marker);
-                    prefix.push(' ');
-                }
+                None => output.push(marker),
                 Some(numbering) => {
                     let offset = if numbering.constant { 0 } else { index as u64 };
                     let number = numbering.start.saturating_add(offset).min(MAX_ITEM_NUMBER);
-                    let _ = write!(prefix, "{number}{marker} ");
+                    let _ = write!(output, "{number}{marker}");
                 }
             }
-            content.clear();
+            output.push(' ');
+            let rest = &SPACES[..output.len() - item_start];
+            let starts_with_text = matches!(
+                children.first().map(|block| &block.kind),
+                Some(BlockKind::Paragraph { .. })
+            );
+            if let Some(checked) = checked {
+                output.push_str(if checked { "[x]" } else { "[ ]" });
+                if starts_with_text {
+                    output.push(' ');
+                } else if !children.is_empty() {
+                    output.push('\n');
+                    output.push_str(rest);
+                }
+            }
+            let start = output.len();
             self.blocks_into(
                 children,
                 Context {
                     tight: !loose,
                     bullet: numbering.is_none().then_some(marker),
                     after_checkbox: checked.is_some(),
-                    ..context.nested(prefix.len())
+                    ..context.nested(rest.len())
                 },
-                &mut content,
+                output,
                 buffer,
             );
             // For example, `* **` is a thematic break and not an item.
-            let starts_with_text = matches!(
-                children.first().map(|block| &block.kind),
-                Some(BlockKind::Paragraph { .. })
-            );
-            if starts_with_text && checked.is_none() {
-                let first_line = content.split('\n').next().unwrap_or_default();
-                if matches!(prefix.as_bytes()[0], b'-' | b'*' | b'_') {
-                    check_buf.clear();
-                    check_buf.push_str(&prefix);
-                    check_buf.push_str(first_line);
-                    if is_thematic_break(&check_buf) {
-                        content = escape_line_start(&content);
-                    }
+            if starts_with_text && checked.is_none() && numbering.is_none() {
+                let first_line = output[item_start..].split('\n').next().unwrap_or_default();
+                if is_thematic_break(first_line) {
+                    let content = escape_line_start(&output[start..]);
+                    output.truncate(start);
+                    output.push_str(&content);
                 }
             }
-            let rest = &SPACES[..prefix.len()];
-            if let Some(checked) = checked {
-                let checkbox = if checked { "[x]" } else { "[ ]" };
-                if content.is_empty() {
-                    output.push_str(&prefix);
-                    output.push_str(checkbox);
-                } else if starts_with_text {
-                    first_prefix.clear();
-                    first_prefix.push_str(&prefix);
-                    first_prefix.push_str(checkbox);
-                    first_prefix.push(' ');
-                    push_prefixed(output, &content, &first_prefix, rest);
-                } else {
-                    output.push_str(&prefix);
-                    output.push_str(checkbox);
-                    output.push('\n');
-                    push_prefixed(output, &content, rest, rest);
-                }
-            } else {
-                push_prefixed(output, &content, &prefix, rest);
-            }
+            prefix_lines(output, start, rest, buffer);
         }
     }
 
@@ -498,7 +481,6 @@ impl Renderer {
         output: &mut String,
         buffer: &mut String,
     ) {
-        let mut content = String::new();
         let mut is_first = true;
         let mut after_empty = false;
         for (part, children) in siblings(parts) {
@@ -518,9 +500,10 @@ impl Renderer {
                     tight,
                     ..context.nested(2)
                 };
-                content.clear();
-                self.blocks_into(children, context, &mut content, buffer);
-                push_prefixed(output, &content, ": ", "  ");
+                output.push_str(": ");
+                let start = output.len();
+                self.blocks_into(children, context, output, buffer);
+                prefix_lines(output, start, "  ", buffer);
                 after_empty = children.is_empty();
             }
             is_first = false;
@@ -602,20 +585,27 @@ fn needs_blank_line(previous: Previous, next: &Block<'_>, tree: &Tree<'_>) -> bo
     }
 }
 
-/// Appends `content` with a prefix on each line. A line without content gets
-/// no trailing whitespace.
-fn push_prefixed(output: &mut String, content: &str, first: &str, rest: &str) {
-    for (index, line) in content.split('\n').enumerate() {
-        let prefix = if index == 0 { first } else { rest };
-        if index > 0 {
-            output.push('\n');
-        }
-        if line.is_empty() {
-            output.push_str(prefix.trim_end());
+/// Adds a prefix to each line of `output[start..]` but the first, which already
+/// has its prefix. A line without content gets no trailing whitespace.
+fn prefix_lines(output: &mut String, start: usize, prefix: &str, buffer: &mut String) {
+    let tail_start = output[start..]
+        .find('\n')
+        .map_or(output.len(), |len| start + len);
+    buffer.clear();
+    buffer.push_str(&output[tail_start..]);
+    output.truncate(tail_start);
+    if tail_start == start {
+        output.truncate(output.trim_end_matches(' ').len());
+    }
+    // The text in the buffer starts with a line break.
+    for line in buffer.split('\n').skip(1) {
+        output.push('\n');
+        output.push_str(if line.is_empty() {
+            prefix.trim_end()
         } else {
-            output.push_str(prefix);
-            output.push_str(line);
-        }
+            prefix
+        });
+        output.push_str(line);
     }
 }
 
@@ -636,5 +626,24 @@ fn push_fenced(output: &mut String, info: &str, text: &str) {
     }
     for _ in 0..fence_len {
         output.push(marker);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix_lines;
+
+    fn prefixed(output: &str, start: usize) -> String {
+        let mut output = output.to_owned();
+        prefix_lines(&mut output, start, "> ", &mut String::new());
+        output
+    }
+
+    #[test]
+    fn lines_without_content_have_no_trailing_space() {
+        assert_eq!(prefixed("> ", 2), ">");
+        assert_eq!(prefixed("> \nfoo", 2), ">\n> foo");
+        assert_eq!(prefixed("> a\n\nb", 2), "> a\n>\n> b");
+        assert_eq!(prefixed("> \n", 2), ">\n>");
     }
 }
