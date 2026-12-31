@@ -20,7 +20,8 @@ const MAX_PADDING_RATIO: usize = 8;
 pub(crate) struct TableBuf {
     /// Concatenated Markdown for all cells.
     pub(crate) content: Output,
-    /// `(byte range in `content.text`, display width)` for each cell, row-major.
+    /// The byte range in `content.text` and the display width of each cell,
+    /// row-major.
     pub(crate) cells: Vec<(Range<usize>, usize)>,
     /// Start index in `cells` for each row, with a trailing sentinel `cells.len()`.
     pub(crate) row_offsets: Vec<usize>,

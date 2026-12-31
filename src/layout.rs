@@ -297,7 +297,8 @@ impl<'o> LineWriter<'o> {
         }
     }
 
-    /// Appends text that can contain line breaks to the current line.
+    /// Appends text that can contain line breaks to the current line. Inline
+    /// content has no empty lines.
     fn push_lines(&mut self, text: &str) {
         for (index, line) in text.split('\n').enumerate() {
             let mut line = line;
