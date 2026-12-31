@@ -15,8 +15,8 @@ pub(crate) struct Tree<'a> {
     /// children.
     pub(crate) inlines: Vec<Inline<'a>>,
     pub(crate) links: Vec<Link<'a>>,
-    /// The text that a reader sees, for each [`Inline::Text`]. This is empty if
-    /// the parser did not have to supply it.
+    /// The text that a reader sees, for each [`Inline::Text`]. Only verification
+    /// uses this, so it is empty in other cases.
     pub(crate) values: Vec<Cow<'a, str>>,
 }
 

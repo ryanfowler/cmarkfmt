@@ -216,7 +216,7 @@ impl<'a> Builder<'a> {
 
     /// Makes all blocks after the block at `index` the descendants of that block.
     fn close(&mut self, index: usize) {
-        self.tree.blocks[index].descendants = (self.tree.blocks.len() - index - 1) as u32;
+        self.tree.blocks[index].descendants = to_u32(self.tree.blocks.len() - index - 1);
     }
 
     /// Converts the children of a block container. `range` is the byte range of
@@ -511,8 +511,8 @@ impl<'a> Builder<'a> {
     /// Returns the content that starts with the inline at `first`.
     fn content_from(&self, first: usize) -> Content {
         Content {
-            start: first as u32,
-            end: self.tree.inlines.len() as u32,
+            start: to_u32(first),
+            end: to_u32(self.tree.inlines.len()),
         }
     }
 
@@ -555,7 +555,7 @@ impl<'a> Builder<'a> {
                     last_text = Some(start..end);
                     self.tree.inlines.push(Inline::Text {
                         source: Cow::Borrowed(source),
-                        value: self.tree.values.len() as u32,
+                        value: to_u32(self.tree.values.len()),
                     });
                     if self.need_values {
                         self.tree.values.push(cow_str(value));
@@ -567,7 +567,7 @@ impl<'a> Builder<'a> {
             let inline = match event {
                 Event::Code(text) => Inline::Code {
                     text: cow_str(text),
-                    fence_len: (source.len() - source.trim_start_matches('`').len()) as u32,
+                    fence_len: to_u32(source.len() - source.trim_start_matches('`').len()),
                 },
                 Event::InlineMath(text) => Inline::Math {
                     display: false,
@@ -624,7 +624,7 @@ impl<'a> Builder<'a> {
                     source = Cow::Owned(collapse_whitespace(&source).into_owned());
                     dest = Cow::Owned(collapse_whitespace(&dest).into_owned());
                 }
-                let index = self.tree.links.len() as u32;
+                let index = to_u32(self.tree.links.len());
                 self.tree.links.push(Link {
                     image: is_image,
                     kind: link_type,
@@ -821,6 +821,13 @@ impl<'a> Builder<'a> {
         }
         output
     }
+}
+
+/// Converts an index or a count. The tree holds small integers to save memory.
+fn to_u32(value: usize) -> u32 {
+    value
+        .try_into()
+        .expect("the document has fewer than 2^32 nodes")
 }
 
 fn cow_str(text: CowStr<'_>) -> Cow<'_, str> {

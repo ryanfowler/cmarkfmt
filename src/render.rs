@@ -191,7 +191,7 @@ impl Renderer {
             blank_line
         });
         match &block.kind {
-            BlockKind::Paragraph { content, .. } | BlockKind::Term(content) => {
+            BlockKind::Paragraph { content, .. } => {
                 let at_line_start = previous.is_some() || !context.after_checkbox;
                 self.paragraph_into(*content, context, at_line_start, output, scratch);
                 return Previous::Paragraph;
@@ -298,6 +298,7 @@ impl Renderer {
                 return Previous::Ignored;
             }
             BlockKind::Item { .. }
+            | BlockKind::Term(_)
             | BlockKind::Definition
             | BlockKind::Row { .. }
             | BlockKind::Cell(_) => unreachable!("the parent renders these blocks"),
@@ -559,11 +560,11 @@ impl Renderer {
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
     ) {
-        // This includes the rows. Cells without a column are not usual.
-        let max_cells = rows.len();
+        // This also counts the rows, but not the cells without a column.
+        let estimated_cells = rows.len();
         let mut buf = table::TableBuf {
-            text: String::with_capacity(max_cells.saturating_mul(8)),
-            cells: Vec::with_capacity(max_cells),
+            text: String::with_capacity(estimated_cells.saturating_mul(8)),
+            cells: Vec::with_capacity(estimated_cells),
             row_offsets: vec![0],
         };
         for (row, cells) in siblings(rows) {
