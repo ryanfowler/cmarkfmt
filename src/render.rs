@@ -227,12 +227,14 @@ impl Renderer {
         &self,
         content: &'a [Inline<'a>],
         in_table: bool,
+        split_words: bool,
         fragments: &mut Vec<Fragment<'a>>,
     ) {
         let style = Style {
             emphasis: self.emphasis,
             keep_markers: self.keep_markers,
             in_table,
+            split_words,
         };
         inline::fragments_into(content, style, fragments);
     }
@@ -249,7 +251,12 @@ impl Renderer {
             Wrap::Width(width) => Wrap::Width(width.saturating_sub(indent)),
             wrap => wrap,
         };
-        self.fill_fragments(content, false, &mut scratch.fragments);
+        self.fill_fragments(
+            content,
+            false,
+            matches!(wrap, Wrap::Width(_)),
+            &mut scratch.fragments,
+        );
         layout::lines_into(
             output,
             &scratch.fragments,
@@ -266,7 +273,7 @@ impl Renderer {
         output: &mut String,
         scratch: &mut RenderScratch<'a>,
     ) {
-        self.fill_fragments(&heading.content, false, &mut scratch.fragments);
+        self.fill_fragments(&heading.content, false, false, &mut scratch.fragments);
         let mut text = String::new();
         let underline = if layout::single_line_into(&mut text, &scratch.fragments) {
             None
@@ -475,7 +482,7 @@ impl Renderer {
         buf.row_offsets.push(0);
         for row in &table.rows {
             for cell in &row.cells {
-                self.fill_fragments(cell, true, &mut scratch.fragments);
+                self.fill_fragments(cell, true, false, &mut scratch.fragments);
                 let start = buf.text.len();
                 if !layout::single_line_into(&mut buf.text, &scratch.fragments) {
                     layout::lines_into(
