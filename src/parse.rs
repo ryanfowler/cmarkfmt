@@ -198,7 +198,7 @@ impl<'a> Builder<'a> {
                         Cow::Owned(label) => Cow::Owned(collapse_whitespace(&label).into_owned()),
                     },
                     dest: slice_or_copy(text, dest_start, &definition.dest),
-                    title: Cow::Owned(definition.title.as_deref().unwrap_or_default().to_owned()),
+                    title: definition.title.as_deref().unwrap_or_default().to_owned(),
                 }));
                 (range, Some(kind))
             })
@@ -841,7 +841,7 @@ impl<'a> Builder<'a> {
                 BlockKind::LinkDefinition(Box::new(LinkDefinition {
                     label: Cow::Owned(collapse_whitespace(label).into_owned()),
                     dest: Cow::Owned(definition.dest.to_string()),
-                    title: Cow::Owned(definition.title.as_deref().unwrap_or_default().to_owned()),
+                    title: definition.title.as_deref().unwrap_or_default().to_owned(),
                 }))
             }
             _ => BlockKind::Ignored(text.trim_end().to_owned()),

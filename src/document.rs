@@ -90,7 +90,8 @@ impl<'a> Document<'a> {
     }
 }
 
-/// Does the same as `text.contains`, but is faster for ordinary text.
+/// Does the same as `text.contains` for an ASCII byte, but is faster for ordinary
+/// text.
 ///
 /// The loop for one chunk has no exit, so the compiler can use vector
 /// instructions for it.

@@ -159,7 +159,7 @@ pub(crate) struct Numbering {
 pub(crate) struct LinkDefinition<'a> {
     pub(crate) label: Cow<'a, str>,
     pub(crate) dest: Cow<'a, str>,
-    pub(crate) title: Cow<'a, str>,
+    pub(crate) title: String,
 }
 
 pub(crate) enum Inline<'a> {
