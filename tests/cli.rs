@@ -24,12 +24,25 @@ fn run(args: &[&str], directory: &Path, stdin: &str) -> Output {
 fn formats_standard_input() {
     let directory = tempfile::tempdir().unwrap();
     let output = run(
-        &["--wrap", "7", "--bullet", "plus"],
+        &["--wrap=7", "--bullet", "plus"],
         directory.path(),
         "* aa bb cc",
     );
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "+ aa bb\n  cc\n");
+}
+
+#[test]
+fn bare_wrap_defaults_to_80_columns() {
+    let directory = tempfile::tempdir().unwrap();
+    let long_line = format!("{} end\n", "word ".repeat(16).trim_end());
+    fs::write(directory.path().join("notes.md"), &long_line).unwrap();
+    let output = run(&["--wrap", "notes.md"], directory.path(), "");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{}\nend\n", "word ".repeat(16).trim_end())
+    );
 }
 
 #[test]

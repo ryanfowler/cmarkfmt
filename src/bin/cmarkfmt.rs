@@ -35,7 +35,15 @@ struct Cli {
     verify: bool,
 
     /// Line breaks in paragraphs: "preserve", "never", or a number of columns.
-    #[arg(long, default_value = "preserve", value_parser = parse_wrap)]
+    /// With no value, wraps at 80 columns.
+    #[arg(
+        long,
+        default_value = "preserve",
+        default_missing_value = "80",
+        num_args = 0..=1,
+        require_equals = true,
+        value_parser = parse_wrap
+    )]
     wrap: Wrap,
 
     /// The Markdown syntax of the input.

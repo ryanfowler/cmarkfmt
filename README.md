@@ -17,7 +17,7 @@ cmarkfmt README.md             # Write the result to standard output.
 cmarkfmt --write *.md          # Replace the files.
 cmarkfmt --check *.md          # List the files that are not formatted.
 cmarkfmt --write --verify *.md  # Verify the output, then replace the files.
-cmarkfmt --wrap 80 < notes.md  # Fill the lines of paragraphs to 80 columns.
+cmarkfmt --wrap < notes.md     # Fill the lines of paragraphs to 80 columns.
 ```
 
 The exit status is 0 for success, 1 if `--check` finds a file that is not formatted, and 2 for an error. Use `--help` to see all options.
